@@ -1,0 +1,10 @@
+; P7 receive side, state machine 0 of PIO0 at a clock divisor of 1, IN_BASE GP0. Takes D0 to D7
+; one clock after it sees the strobe high, then waits for the strobe low: no part of the timing
+; depends on the sender's clock rate. Autopush at 32 bits, shift right.
+.program p7_rx
+.pio_version 1
+.wrap_target
+    wait 1 pin 8
+    in pins, 8
+    wait 0 pin 8
+.wrap

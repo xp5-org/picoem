@@ -35657,3 +35657,40 @@ fn test_rom_word_write_is_ignored_like_byte_write() {
     assert!(!bus.atomics.is_bus_fault(0), "ROM writes must not fault");
     assert_eq!(bus.read32(0x24, 0), before);
 }
+
+/// Code run from flash pays the XIP cache: with the Pico 2 SDK's QMI setup, the first line
+/// is a fresh 110-cycle transfer and each following line a chained 50-cycle one, since the
+/// next miss arrives while the chip select is held. A second pass over the same code hits.
+#[test]
+fn xip_fetch_pays_fresh_then_chained_misses_and_then_hits() {
+    use crate::peripherals::xip_timing::QmiPreset;
+    let (mut c, mut bus) = core_and_bus();
+    let mut img = vec![0u8; 2048 + 4];
+    for i in 0..1024 {
+        img[2 * i] = 0x00;
+        img[2 * i + 1] = 0xBF; // nop
+    }
+    bus.load_flash(&img);
+    let (t, f, r) = QmiPreset::Pico2Sdk.m0();
+    bus.qmi_regs[0x0C / 4] = t;
+    bus.qmi_regs[0x10 / 4] = f;
+    bus.qmi_regs[0x14 / 4] = r;
+    let run = |c: &mut CortexM33, bus: &mut Bus| {
+        c.regs.set_pc(0x1000_0000);
+        let start = c.cycles;
+        for _ in 0..1024 {
+            c.step(bus);
+        }
+        assert_eq!(c.regs.pc(), 0x1000_0800);
+        c.cycles - start
+    };
+    // 1024 nops in 256 lines: one fresh miss, 255 chained, each past the one-cycle hit.
+    assert_eq!(run(&mut c, &mut bus), 1024 + 109 + 255 * 49);
+    let s = bus.xip.stats;
+    assert_eq!((s.fresh, s.chained, s.misses, s.hits), (1, 255, 256, 256));
+    // The whole loop is 2 KB, well inside the 16 KB cache: every fetch hits.
+    assert_eq!(run(&mut c, &mut bus), 1024);
+    // With the model off, flash costs what SRAM does.
+    bus.xip.enabled = false;
+    assert_eq!(run(&mut c, &mut bus), 1024);
+}

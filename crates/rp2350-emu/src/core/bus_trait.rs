@@ -138,6 +138,22 @@ pub trait CoreBus {
     /// non-sequential (penalty applies). Silicon fidelity fix from
     /// test_silicon baseline campaign (2026-04-16).
     fn last_fetch_addr(&self) -> u32;
+
+    /// The core cycle of the instruction about to execute, for memory timing that depends on
+    /// time, the XIP cache and QMI.
+    #[inline(always)]
+    fn set_now(&mut self, _cycle: u64) {}
+
+    /// Wait states beyond one cycle to fetch the instruction word at `addr` from the XIP
+    /// windows. A bus with no XIP timing returns 0.
+    #[inline(always)]
+    fn xip_fetch_wait(&mut self, _addr: u32) -> u32 {
+        0
+    }
+
+    /// Brackets the decode cache's instruction reads, which `xip_fetch_wait` times instead.
+    #[inline(always)]
+    fn set_ifetch(&mut self, _on: bool) {}
     fn set_last_fetch_addr(&mut self, addr: u32);
 
     /// MMIO trace sink. TRANSIENT: used by `CortexM33`'s PPB-intercept

@@ -1,0 +1,16 @@
+; P8 receive side, data pass, state machine 0 of PIO0 at a clock divisor of 1, IN_BASE GP0.
+; Each packet is a marker bit and one 32-bit word sent while SYNC is high. For each packet the
+; machine waits for SYNC to fall and rise again, then for the delay the CPU writes into the nop,
+; 1 plus the trained sample offset, then samples one bit every 4 clocks from the second bit on.
+; Autopush at 32 bits, shift right, so each packet gives one word.
+.program p8_rx
+.pio_version 1
+.wrap_target
+    wait 0 pin 1
+    wait 1 pin 1
+    set x, 31
+    nop [2]
+bit:
+    in pins, 1 [2]
+    jmp x-- bit
+.wrap

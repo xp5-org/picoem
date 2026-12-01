@@ -94,6 +94,37 @@ impl IoBank0 {
         enabled != 0 && (0..4).any(|b| self.ints(0, b) != 0 || self.ints(1, b) != 0)
     }
 
+    /// Pins with an interrupt enabled for either processor.
+    pub(crate) fn inte_pins(&self) -> u32 {
+        let mut pins = 0;
+        for bank in 0..4 {
+            let e = self.proc0_inte[bank] | self.proc1_inte[bank];
+            if e == 0 {
+                continue;
+            }
+            for i in 0..8 {
+                if e >> (4 * i) & 0xF != 0 {
+                    pins |= 1 << (bank * 8 + i);
+                }
+            }
+        }
+        pins
+    }
+
+    /// Whether both edge latches of every pin in `pins` are set, so more
+    /// edges on those pins change nothing in INTR.
+    pub(crate) fn edges_latched(&self, pins: u32) -> bool {
+        let mut left = pins & ((1 << NUM_GPIOS) - 1);
+        while left != 0 {
+            let pin = left.trailing_zeros() as usize;
+            left &= left - 1;
+            if (self.intr[pin / 8] >> (4 * (pin % 8))) & 0b1100 != 0b1100 {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn new() -> Self {
         // FUNCSEL default for every pin is 31 (NULL / Hi-Z).
         let mut ctrl = [0u32; NUM_GPIOS];

@@ -174,7 +174,11 @@ mod pio_tests;
 #[cfg(test)]
 mod block_tests;
 
+#[cfg(test)]
+mod evclock_tests;
+
 pub use self::bus::Bus;
+pub use self::bus::evclock::EvStats;
 pub use self::core::CortexM0Plus;
 pub use self::core::block::{BlockMode, BlockStats, Blocks};
 pub use self::memory::{Memory, ROM_SIZE, SRAM_SIZE, bank_for_address};
@@ -203,6 +207,13 @@ impl Default for Config {
 
 /// Default quantum size in cycles. Matches `rp2350_emu`.
 pub const DEFAULT_STEP_QUANTUM: u32 = 64;
+
+/// Inside [`Emulator::run_watch`], cycles a quantum runs past a core store to
+/// a register that can move a pin before it ends.
+pub const PIN_WRITE_SPAN: u64 = 64;
+
+/// Whether [`Emulator::event_clock`] starts on.
+pub const EVENT_CLOCK_DEFAULT: bool = true;
 
 /// Top-level RP2040 emulator. Owns dual Cortex-M0+ cores, bus fabric,
 /// memory, and clock.
@@ -273,9 +284,11 @@ pub struct IdleSkip {
     /// Detector event counts, per core; diagnostics only.
     pub stats: [IdleStats; 2],
     /// The watch-mode snapshot that may outlive the quantum end, with the
-    /// fingerprint of its inputs at that end; see `snap_carries`.
+    /// fingerprint of its inputs other than SRAM at that end and
+    /// [`Bus::ext_sram_writes`] then; see `snap_carries`.
     carry: Option<usize>,
     carry_vals: Vec<u32>,
+    carry_ext: u64,
     /// Scratch for `snap_carries`.
     carry_now: Vec<u32>,
     snap: [Option<IdleSnap>; 2],
@@ -303,6 +316,7 @@ impl Default for IdleSkip {
             stats: [IdleStats::default(); 2],
             carry: None,
             carry_vals: Vec::new(),
+            carry_ext: 0,
             carry_now: Vec::new(),
             snap: [None, None],
             park: [None, None],
@@ -359,7 +373,7 @@ const IDLE_BUSY_CYCLES: u64 = 1 << 18;
 const IDLE_PARKED_HEADS: usize = 16;
 
 /// Longest a core waits after an exception before snapshots resume.
-const IDLE_SETTLE_CYCLES: u64 = 1024;
+pub(crate) const IDLE_SETTLE_CYCLES: u64 = 1024;
 
 /// The cycles of the whole passes of `iter` cycles in `span`. A quantum
 /// is usually under two passes, so the division is rare.
@@ -390,6 +404,23 @@ pub(crate) fn is_busy_head(table: &[(u32, u64)], pc: u32, now: u64) -> bool {
 pub struct Emulator {
     /// Exact idle-loop skip; see [`IdleSkip`].
     pub idle: IdleSkip,
+    /// Event clock of the Serial model. While on, a quantum boundary at
+    /// which no peripheral can raise an interrupt, move a FIFO or change a
+    /// sampled pin runs no peripheral tail; PWM and PIO are caught up in
+    /// one step at the next event, before a bus access that reads them,
+    /// and before a run call returns. Core-visible state is the same on
+    /// and off. `PICOEM_EVCLOCK=on|off` overrides at build.
+    pub event_clock: bool,
+    /// The boundary that closed the last quantum ran no tail.
+    ev_light: bool,
+    /// A full boundary has closed and no span is open: the interrupt lines
+    /// it found high, for [`Self::ev_arm`] at the start of the next quantum.
+    ev_arm_due: Option<u32>,
+    /// Pins [`Self::run_watch`] samples at every boundary.
+    ev_watch: u32,
+    /// The last full boundary took the slow branch of the tail, the one
+    /// that counts PIO ticks.
+    ev_slow_tail: bool,
     /// Block engine for a core stepping alone; see [`Blocks`]. Off by
     /// default; `PICOEM_BLOCKS=on|check|off` overrides at build, and
     /// `PICOEM_JIT=on` compiles hot blocks when built with the `jit` feature.
@@ -586,6 +617,9 @@ impl Emulator {
         self.bus.pwm.reset();
         self.bus.dma.reset();
         self.bus.irq_pending = 0;
+        self.bus.ev = Default::default();
+        self.ev_light = false;
+        self.ev_arm_due = None;
         for n in &mut self.bus.nvics {
             n.reset();
         }
@@ -820,7 +854,9 @@ impl Emulator {
             }
             return Err(EmulatorError::NotSupportedInThreadedMode);
         }
-        Ok(self.step_serial())
+        let consumed = self.step_serial();
+        self.ev_flush();
+        Ok(consumed)
     }
 
     /// Drain the bus's pending decode-cache invalidations into both
@@ -882,6 +918,7 @@ impl Emulator {
         // the stretch from its snapshot to the compare, nothing before it.
         // Once the pass is dirty the next visit drops the snapshot whatever
         // else it reads or stores, so classifying stops there.
+        self.bus.idle.settle();
         self.bus.idle.on = track && self.idle.snap[core].is_some() && !self.bus.idle.dirty;
         self.bus.idle.watch = watch;
         track
@@ -900,18 +937,27 @@ impl Emulator {
         let blocks = self.blocks.mode != BlockMode::Off && !self.bus.mmio_trace_enabled;
         loop {
             let track = self.idle_track(k);
+            #[allow(unused_mut, unused_assignments)]
+            let mut visited = false;
             let (pc0, mut c) = if blocks {
                 let budget = target.saturating_sub(self.clock.cycles).max(1);
                 #[cfg(feature = "jit")]
                 let chained = if self.blocks.jit {
-                    let ctl = crate::core::block::ChainCtl {
+                    let mut ctl = crate::core::block::ChainCtl {
                         track,
                         fails_maxed: self.idle.fails[k] >= IDLE_MAX_FAILS,
                         snap: self.idle.snap[k].as_ref().map(|s| (s.pc, s.regs.r[13], s.regs.r[14])),
                         busy: &self.idle.busy[k],
                         clock: self.clock.cycles,
+                        core_cycles: self.cores[k].cycles,
+                        settle: self.idle.settle[k],
+                        visited: false,
                     };
-                    self.cores[k].run_chain(&mut self.bus, &mut self.blocks, budget, &ctl)
+                    let e = self.cores[k].run_chain(&mut self.bus, &mut self.blocks, budget, &mut ctl);
+                    let settle = ctl.settle;
+                    visited = ctl.visited && e.is_some();
+                    self.idle.settle[k] = settle;
+                    e
                 } else {
                     None
                 };
@@ -933,7 +979,9 @@ impl Emulator {
             };
             self.bus.idle.on = false;
             let pc1 = self.cores[k].regs.pc();
-            if track && pc1 < pc0 {
+            // A chain that ends right after a visit it made itself has
+            // made this one already.
+            if track && pc1 < pc0 && !visited {
                 let room = target.saturating_sub(self.clock.cycles + c);
                 c += self.idle_head_visit(k, pc1, room);
             }
@@ -948,6 +996,7 @@ impl Emulator {
                 && !self.bus.wfe_waiting[other]
                 && self.idle.park[other].is_none();
             if self.clock.cycles >= target
+                || self.bus.pin_write
                 || self.cores[k].is_halted()
                 || self.bus.wfe_waiting[k]
                 || self.idle.park[k].is_some()
@@ -974,8 +1023,9 @@ impl Emulator {
 
     /// At a quantum boundary: a park carries on while no IRQ waits for the
     /// core, the bus saw no conflict, the pass did not read the TIMER, and
-    /// everything it read still holds the value it had at park time.
-    fn park_carries(&mut self, core: usize) -> bool {
+    /// everything it read still holds the value it had at park time. After
+    /// a `light` boundary only the side state can have changed.
+    fn park_carries(&mut self, core: usize, light: bool) -> bool {
         let w = &self.bus.park[core];
         if w.hit || w.timer {
             return false;
@@ -983,17 +1033,22 @@ impl Emulator {
         if self.bus.nvics[core].pending_and_enabled() != 0 || self.bus.ppb[core].icsr & (1 << 28 | 1 << 26) != 0 {
             return false;
         }
-        self.bus.park_inputs_held(core)
+        if light { self.bus.park_side_held(core) } else { self.bus.park_inputs_held(core) }
     }
 
     /// At a quantum boundary, after the parks are settled: a watch-mode
     /// snapshot carries on while the other core stays parked, its pass so
     /// far is clean, read no TIMER and is younger than a quantum, no
     /// exception waits for the core, and everything the pass has read
-    /// holds the value it had at the end of the last quantum. The pass then
+    /// holds the value it had at the end of the last quantum: no SRAM write
+    /// outside a core came between, since the other core is parked, and
+    /// the other inputs compare equal. The pass then
     /// runs as it would have run wholly in the new quantum, so its compare
-    /// means what a compare inside one quantum means.
-    fn snap_carries(&mut self, core: usize) -> bool {
+    /// means what a compare inside one quantum means. After a `light`
+    /// boundary no tail ran between the two fingerprints, and neither was
+    /// taken.
+    fn snap_carries(&mut self, core: usize, light: bool) -> bool {
+        self.bus.idle.settle();
         let Some(s) = &self.idle.snap[core] else { return false };
         if !s.watch || self.bus.idle.dirty || self.bus.idle.timer {
             return false;
@@ -1005,6 +1060,12 @@ impl Emulator {
             return false;
         }
         if self.bus.nvics[core].pending_and_enabled() != 0 || self.bus.ppb[core].icsr & (1 << 28 | 1 << 26) != 0 {
+            return false;
+        }
+        if light {
+            return true;
+        }
+        if self.bus.ext_sram_writes != self.idle.carry_ext {
             return false;
         }
         self.bus.idle_fingerprint(core, &mut self.idle.carry_now);
@@ -1072,6 +1133,7 @@ impl Emulator {
     /// snapshot or takes one, as [`IdleSkip`] describes; returns the cycles skipped,
     /// whole passes that fit in `room`.
     fn idle_head_visit(&mut self, core: usize, pc: u32, room: u64) -> u64 {
+        self.bus.idle.settle();
         let clean = !self.bus.idle.dirty;
         let event = self.bus.idle.event;
         let exception = self.bus.idle.exception;
@@ -1197,7 +1259,7 @@ impl Emulator {
         // observe a current cycle. Staleness is bounded by one quantum.
         self.bus.master_cycle = self.clock.cycles;
         let start = self.clock.cycles;
-        let target = start.wrapping_add(self.step_quantum as u64);
+        let mut target = start.wrapping_add(self.step_quantum as u64);
 
         // Per HLD 2026.04.26 V5 §5.2.3: accumulate per-core cycle counts
         // across the inner loop so the slow-branch SysTick advance
@@ -1206,11 +1268,17 @@ impl Emulator {
         // shared register).
         let mut c0_total: u64 = 0;
         let mut c1_total: u64 = 0;
+        // Nothing has run since the boundary that closed the last quantum,
+        // so this is where a quiet span starts.
+        if let Some(level) = self.ev_arm_due.take() {
+            self.ev_arm(level);
+        }
+        let light_head = std::mem::take(&mut self.ev_light);
         for k in 0..2 {
             if self.idle.park[k].is_none() {
                 continue;
             }
-            if self.park_carries(k) {
+            if self.park_carries(k, light_head) {
                 self.idle.stats[k].carried += 1;
             } else {
                 if self.bus.park[k].timer && !self.bus.park[k].hit {
@@ -1225,7 +1293,7 @@ impl Emulator {
         // Memory, pins and peripherals may have changed since the last
         // quantum: start the idle-loop detector afresh, but for a pass whose
         // inputs so far all held.
-        let keep = self.idle.carry.take().filter(|&k| self.snap_carries(k));
+        let keep = self.idle.carry.take().filter(|&k| self.snap_carries(k, light_head));
         // A snapshot that has outlived a whole quantum is not on a pass
         // short enough to park: its head is busy.
         for k in 0..2 {
@@ -1253,6 +1321,13 @@ impl Emulator {
         while self.clock.cycles < target
             && (!self.cores[0].is_halted() || !self.cores[1].is_halted())
         {
+            // A pin a core store moves through a PIO program or the GPIO
+            // registers shows within a few dozen cycles, so the quantum ends
+            // there and a pin watcher sees it at that boundary.
+            if self.bus.pin_write {
+                self.bus.pin_write = false;
+                target = target.min(self.clock.cycles.wrapping_add(PIN_WRITE_SPAN));
+            }
             for k in 0..2 {
                 if self.idle.park[k].is_some() && self.bus.park[k].hit {
                     self.idle.stats[k].hits += 1;
@@ -1335,13 +1410,6 @@ impl Emulator {
             let credit = self.settle_park(k);
             if k == 0 { c0_total += credit } else { c1_total += credit }
         }
-        self.idle.carry = None;
-        for k in 0..2 {
-            if self.idle.snap[k].as_ref().is_some_and(|s| s.watch) && !self.bus.idle.dirty && !self.bus.idle.timer {
-                self.bus.idle_fingerprint(k, &mut self.idle.carry_vals);
-                self.idle.carry = Some(k);
-            }
-        }
 
         let mut consumed = self.clock.cycles.wrapping_sub(start);
         // tech_debt §1649: when both cores are blocked (halted-or-WFE)
@@ -1392,6 +1460,54 @@ impl Emulator {
             consumed = self.step_quantum as u64;
             self.clock.cycles = self.clock.cycles.wrapping_add(consumed);
         }
+        // Inside a quiet span, before its bound, the tail below would
+        // change nothing a core or the idle detector can read without a bus
+        // access: this is a light boundary. JIT HLD §16.
+        let light = consumed != 0 && self.bus.ev.quiet && self.clock.cycles < self.bus.ev.until;
+        // The fingerprint a carried snapshot is compared with at the start
+        // of the next quantum, taken before the tail; a light boundary has
+        // no tail to compare across.
+        self.idle.carry = None;
+        self.bus.idle.settle();
+        for k in 0..2 {
+            if self.idle.snap[k].as_ref().is_some_and(|s| s.watch) && !self.bus.idle.dirty && !self.bus.idle.timer {
+                if !light {
+                    self.bus.idle_fingerprint(k, &mut self.idle.carry_vals);
+                    self.idle.carry_ext = self.bus.ext_sram_writes;
+                }
+                self.idle.carry = Some(k);
+            }
+        }
+        if light {
+            self.bus.master_cycle = self.bus.master_cycle.wrapping_add(consumed);
+            let ev = &mut self.bus.ev;
+            ev.pio_pending[0] += consumed;
+            ev.pio_pending[1] += consumed;
+            ev.pwm_pending += consumed;
+            ev.gpio_due = true;
+            ev.stats.light += 1;
+            if self.ev_slow_tail {
+                self.pio_tick_count = self.pio_tick_count.wrapping_add(consumed);
+                if self.bus.gpio_in & (1u32 << 4) == 0 {
+                    self.pio_tick_iow_low_count = self.pio_tick_iow_low_count.wrapping_add(consumed);
+                }
+            }
+            // An event flag the wake check consumes is part of the
+            // snapshot's fingerprint.
+            if self.wake_checks() {
+                self.idle.carry = None;
+            }
+            self.ev_light = true;
+            return consumed;
+        }
+        if self.bus.ev.live {
+            if self.bus.ev.quiet {
+                self.bus.ev.quiet = false;
+                self.bus.ev.stats.ended_until += 1;
+            }
+            self.bus.ev_sync_all();
+            self.bus.ev.live = false;
+        }
         // See the fn docstring for the rationale on the fast-path and
         // the per-cycle interleave. Measured impact of the fast-path
         // gate on paced_bench_rp2040 (pure ALU, PIO disabled): without
@@ -1421,7 +1537,9 @@ impl Emulator {
         // SysTick-disabled workloads, almost everything, keep their
         // fast-path eligibility.
         let systick_idle = !self.bus.systicks[0].is_enabled() && !self.bus.systicks[1].is_enabled();
-        if pio_idle && peri_idle && dma_idle && systick_idle && !any_irq {
+        let level;
+        self.ev_slow_tail = !(pio_idle && peri_idle && dma_idle && systick_idle && !any_irq);
+        if !self.ev_slow_tail {
             self.tick_pio(consumed as u32);
             // Advance lazy-scheduled peripherals (TIMER alarms) by the
             // same window the cores consumed. Any alarm matching inside
@@ -1430,7 +1548,7 @@ impl Emulator {
             // in one quantum sees the IRQ land by the start of the
             // next.
             self.bus.advance_lazy_scheduled(consumed);
-            self.drain_pending_irqs_to_cores();
+            level = self.drain_pending_irqs_to_cores();
             self.update_gpio();
             if let Some(t) = self.gpio_trace.as_mut() {
                 t.extend(std::iter::repeat_n(self.bus.gpio_in, consumed as usize));
@@ -1471,10 +1589,117 @@ impl Emulator {
                 }
                 left -= 1;
             }
-            self.drain_pending_irqs_to_cores();
+            level = self.drain_pending_irqs_to_cores();
         }
         self.wake_checks();
+        if self.event_clock {
+            self.bus.ev.stats.full += 1;
+            self.ev_arm_due = Some(level);
+        }
         consumed
+    }
+
+    /// After a full boundary, with nothing run since: opens a quiet span
+    /// when no peripheral can raise an interrupt, move a FIFO or change a
+    /// sampled pin for at least a quantum. `level` is the interrupt lines
+    /// that boundary found high. JIT HLD §16.3 to §16.5.
+    fn ev_arm(&mut self, level: u32) {
+        use crate::bus::evclock as ev;
+        let bus = &mut self.bus;
+        let spans = [0, 1].map(|b| bus.pio[b].quiet_span_cached(bus.gpio_in, &mut bus.ev.pio_cache[b]));
+        let bus = &self.bus;
+        let now = self.clock.cycles;
+        let mut until = now + (1 << 30);
+        let refuse = 'r: {
+            if level != 0 || bus.irq_pending != 0 {
+                break 'r Some(ev::REFUSE_IRQ);
+            }
+            if self.gpio_trace.is_some() || bus.mmio_trace_enabled || bus.psram.is_some() {
+                break 'r Some(ev::REFUSE_TRACE);
+            }
+            if bus.systicks[0].is_enabled() || bus.systicks[1].is_enabled() {
+                break 'r Some(ev::REFUSE_SYSTICK);
+            }
+            // An I2C tick only routes its level, which `level` holds.
+            if !(bus.uart0.ticks_nothing()
+                && bus.uart1.ticks_nothing()
+                && bus.spi0.ticks_nothing()
+                && bus.spi1.ticks_nothing()
+                && bus.adc.ticks_nothing())
+            {
+                break 'r Some(ev::REFUSE_PERIPHERAL);
+            }
+            if bus.dma.any_busy() {
+                break 'r Some(ev::REFUSE_DMA);
+            }
+            if spans[0].cycles == 0 || spans[1].cycles == 0 {
+                break 'r Some(ev::REFUSE_PIO);
+            }
+            // Pins sampled at a boundary: WAIT pins of stalled state
+            // machines, pins with an IO_BANK0 interrupt enabled, watched
+            // pins, and every pin while a park or a tracked pass has read
+            // GPIO_IN. The external driver's pins hold whatever PIO does.
+            let mut observed = spans[0].observed | spans[1].observed | bus.io_bank0.inte_pins() | self.ev_watch;
+            if bus.park.iter().any(|p| p.active && p.gpio) || bus.idle.logging && bus.idle.gpio {
+                observed = u32::MAX;
+            }
+            let driven = (spans[0].driven | spans[1].driven) & !bus.external_gpio_in_mask & 0x3FFF_FFFF;
+            if observed & driven != 0 || !bus.io_bank0.edges_latched(driven) {
+                break 'r Some(ev::REFUSE_PINS);
+            }
+            for s in spans {
+                until = until.min(now + s.cycles as u64 + 1);
+            }
+            if let Some(w) = bus.pwm.cycles_to_irq_wrap() {
+                until = until.min(now + w as u64);
+            }
+            if let Some(fire) = bus.timer.next_armed_fire_cycle() {
+                until = until.min(fire);
+            }
+            if until < now + self.step_quantum as u64 {
+                break 'r Some(ev::REFUSE_NEAR);
+            }
+            None
+        };
+        let e = &mut self.bus.ev;
+        match refuse {
+            Some(why) => e.stats.refused[why] += 1,
+            None => {
+                e.quiet = true;
+                e.live = true;
+                e.until = until;
+                e.stats.spans += 1;
+            }
+        }
+    }
+
+    /// Before a run call returns: ends the open span and applies every
+    /// tick it owes and the GPIO merge, so the embedder finds the state the
+    /// per-quantum tails leave. JIT HLD §16.8.
+    fn ev_flush(&mut self) {
+        self.ev_arm_due = None;
+        if !self.bus.ev.live {
+            return;
+        }
+        if self.bus.ev.quiet {
+            self.bus.ev.quiet = false;
+            self.bus.ev.stats.ended_return += 1;
+        }
+        self.bus.ev_sync_all();
+        self.bus.ev.live = false;
+        // The next quantum starts as after a full boundary, so the
+        // snapshot it may carry needs its fingerprint.
+        if std::mem::take(&mut self.ev_light)
+            && let Some(k) = self.idle.carry
+        {
+            self.bus.idle_fingerprint(k, &mut self.idle.carry_vals);
+            self.idle.carry_ext = self.bus.ext_sram_writes;
+        }
+    }
+
+    /// What the event clock did so far; diagnostics only.
+    pub fn ev_stats(&self) -> EvStats {
+        self.bus.ev.stats
     }
 
     /// Drain [`Bus::irq_pending`] into both cores' NVIC pending
@@ -1495,9 +1720,9 @@ impl Emulator {
     /// return. Pending it while the handler runs, before the handler
     /// clears the source, would enter the handler a second time with
     /// nothing to service.
-    fn drain_pending_irqs_to_cores(&mut self) {
-        if self.bus.irq_pending != 0 {
-            let raised = std::mem::replace(&mut self.bus.irq_pending, 0);
+    fn drain_pending_irqs_to_cores(&mut self) -> u32 {
+        let raised = std::mem::replace(&mut self.bus.irq_pending, 0);
+        if raised != 0 {
             for c in 0..2 {
                 let active = (self.bus.ppb[c].active >> 16) as u32;
                 let bits = raised & !active;
@@ -1508,6 +1733,7 @@ impl Emulator {
                 }
             }
         }
+        raised
     }
 
     /// Per HLD 2026.04.26 V5 §5.2.3: advance each core's SysTick by
@@ -1548,8 +1774,7 @@ impl Emulator {
         if gpio_in & (1u32 << 4) == 0 {
             self.pio_tick_iow_low_count = self.pio_tick_iow_low_count.wrapping_add(cycles as u64);
         }
-        self.bus.pio[0].step_n(cycles, gpio_in);
-        self.bus.pio[1].step_n(cycles, gpio_in);
+        self.step_pio(cycles, gpio_in);
         // Observe PIO0 SM0's PC after the step. Tracks max PC and the
         // number of times the PC differs from the prior observation
         // (counts both linear advances and jumps; sequential same-PC
@@ -1583,8 +1808,21 @@ impl Emulator {
             return;
         }
         let gpio_in = self.bus.gpio_in;
-        for pio in &mut self.bus.pio {
-            pio.step_n(cycles, gpio_in);
+        self.step_pio(cycles, gpio_in);
+    }
+
+    /// Steps both PIO blocks by `cycles` system clocks. With the event
+    /// clock on the step runs from the decoded programs its catch-up
+    /// keeps; the end state is that of `PioBlock::step_n`.
+    #[inline]
+    fn step_pio(&mut self, cycles: u32, gpio_in: u32) {
+        let bus = &mut self.bus;
+        for b in 0..2 {
+            if self.event_clock {
+                bus.pio[b].step_quiet(cycles, gpio_in, &mut bus.ev.pio_cache[b]);
+            } else {
+                bus.pio[b].step_n(cycles, gpio_in);
+            }
         }
     }
 
@@ -1606,6 +1844,7 @@ impl Emulator {
                     break;
                 }
             }
+            self.ev_flush();
             return Ok(self.clock.cycles.wrapping_sub(start));
         }
         #[cfg(all(
@@ -1653,6 +1892,36 @@ impl Emulator {
         }
     }
 
+    /// [`Self::run`] that also returns at the first quantum boundary where a
+    /// pin in `pins` differs from its level at entry. One call replaces a
+    /// call per quantum and lets the event clock work across the
+    /// boundaries. A core store to a PIO block, the SIO GPIO output or
+    /// enable registers or IO_BANK0 ends its quantum [`PIN_WRITE_SPAN`]
+    /// cycles later, so a pin it moves shows at a boundary near the store
+    /// whatever the quantum. The boundaries match a call per quantum only
+    /// while no core makes such a store. Serial model only.
+    pub fn run_watch(&mut self, cycles: u64, pins: u32) -> Result<u64, EmulatorError> {
+        if self.execution_model != ExecutionModel::Serial {
+            return Err(EmulatorError::NotSupportedInThreadedMode);
+        }
+        let start = self.clock.cycles;
+        let level = self.bus.gpio_in & pins;
+        self.ev_watch = pins;
+        self.bus.pin_watch = pins != 0;
+        while self.clock.cycles.wrapping_sub(start) < cycles {
+            let consumed = self.step_serial();
+            // A light boundary ran no merge: no watched pin can have moved.
+            if consumed == 0 || !self.ev_light && self.bus.gpio_in & pins != level {
+                break;
+            }
+        }
+        self.ev_watch = 0;
+        self.bus.pin_watch = false;
+        self.bus.pin_write = false;
+        self.ev_flush();
+        Ok(self.clock.cycles.wrapping_sub(start))
+    }
+
     /// Advance the emulator by exactly one quantum (`step_quantum`
     /// cycles). Primary entry point for the Threaded path; on Serial
     /// this is the same as [`Self::step`] and returns the cycles
@@ -1663,7 +1932,11 @@ impl Emulator {
     /// return the cached error without re-attempting workers.
     pub fn run_quantum(&mut self) -> Result<u64, EmulatorError> {
         match self.execution_model {
-            ExecutionModel::Serial => Ok(self.step_serial()),
+            ExecutionModel::Serial => {
+                let consumed = self.step_serial();
+                self.ev_flush();
+                Ok(consumed)
+            }
             ExecutionModel::Threaded => self.run_quantum_threaded(),
         }
     }
@@ -1765,6 +2038,11 @@ impl Emulator {
             bus_is_placeholder: false,
             idle: IdleSkip::default(),
             blocks: Blocks::default(),
+            event_clock: false,
+            ev_light: false,
+            ev_arm_due: None,
+            ev_watch: 0,
+            ev_slow_tail: false,
         };
         self.threaded = Some(threaded::ThreadedEmulator::from_emulator(seeded));
         self.bus_is_placeholder = true;
@@ -1810,30 +2088,7 @@ impl Emulator {
     /// `bus.gpio_in` would be silently clobbered the next time
     /// `update_gpio` ran.
     pub(crate) fn update_gpio(&mut self) {
-        let mut out = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
-        for pio in &self.bus.pio {
-            let pio_mask = pio.pad_oe;
-            out = (out & !pio_mask) | (pio.pad_out & pio_mask);
-        }
-        let io = &self.bus.io_bank0;
-        out = ((out ^ io.out_invert) & !io.out_low) | io.out_high;
-        out &= 0x3FFF_FFFF;
-        if let Some(ref mut psram) = self.bus.psram
-            && let Some(miso) = psram.tick(out)
-        {
-            let pin = psram.pin_miso();
-            let mask = 1u32 << pin;
-            out = (out & !mask) | ((miso as u32) << pin);
-        }
-        let ext_mask = self.bus.external_gpio_in_mask;
-        if ext_mask != 0 {
-            out = (out & !ext_mask) | (self.bus.external_gpio_in_override & ext_mask);
-        }
-        self.bus.gpio_in = out;
-        self.bus.io_bank0.set_inputs(out);
-        if self.bus.io_bank0.irq_active() {
-            self.bus.irq_pending |= 1 << crate::irq::IRQ_IO_IRQ_BANK0;
-        }
+        self.bus.merge_gpio();
     }
 
     /// WFE/SEV / WFI quantum-end wake check. See `wrk_docs/2026.04.26
@@ -1857,12 +2112,14 @@ impl Emulator {
     /// explicit `event_flag[1] = false` reset (`maybe_wake_core1`) is
     /// preserved verbatim — that's an intentional clean-launch reset,
     /// not part of the WFE/SEV protocol.
-    fn wake_checks(&mut self) {
+    fn wake_checks(&mut self) -> bool {
+        let mut consumed_event = false;
         for core in 0..2 {
             // WFE wake: parked core + latched event = consume + un-park.
             if self.bus.wfe_waiting[core] && self.bus.event_flag[core] {
                 self.bus.event_flag[core] = false;
                 self.bus.wfe_waiting[core] = false;
+                consumed_event = true;
             }
             // An enabled interrupt that can preempt also wakes WFE, per
             // ARMv6-M B1.5.18: the core takes it and returns from the
@@ -1880,6 +2137,7 @@ impl Emulator {
                 self.cores[core].wake();
             }
         }
+        consumed_event
     }
 
     /// Halt core 1 and synchronously re-arm the multicore-launch FSM.
@@ -2246,7 +2504,17 @@ impl EmulatorBuilder {
             bus_is_placeholder: false,
             idle: IdleSkip::default(),
             blocks: Blocks::default(),
+            event_clock: EVENT_CLOCK_DEFAULT,
+            ev_light: false,
+            ev_arm_due: None,
+            ev_watch: 0,
+            ev_slow_tail: false,
         };
+        match std::env::var("PICOEM_EVCLOCK").as_deref() {
+            Ok("on") | Ok("1") => emu.event_clock = true,
+            Ok("off") | Ok("0") => emu.event_clock = false,
+            _ => {}
+        }
         emu.blocks.mode = match std::env::var("PICOEM_BLOCKS").as_deref() {
             Ok("on") | Ok("1") => BlockMode::On,
             Ok("check") => BlockMode::Check,

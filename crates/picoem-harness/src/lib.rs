@@ -89,6 +89,7 @@ pub mod silicon_periph_rp2040;
 pub mod silicon_scenarios;
 pub mod test_silicon_common;
 pub mod thumb32_gen;
+pub mod xip_cases;
 
 use rand::SeedableRng;
 use rand::rngs::StdRng;

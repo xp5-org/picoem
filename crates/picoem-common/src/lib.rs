@@ -12,6 +12,8 @@ pub mod fifo;
 pub mod memory;
 pub mod pacer;
 pub mod pio;
+// Bounds for chip crates that defer PIO stepping, on `PioBlock`.
+mod pio_quiet;
 // Thread-coordination primitives (Dual-execution HLD V1 §6.4 step 1).
 // Worker affinity helpers are OS-gated inside `threaded::worker`, but
 // the queue/barrier primitives are portable and remain available for
@@ -27,6 +29,7 @@ pub use self::memory::{Memory, ROM_SIZE, SRAM_SIZE};
 pub use self::pacer::Pacer;
 pub use self::pacer::{PacerSnapshot, PacerStats};
 pub use self::pio::PioBlock;
+pub use self::pio_quiet::{QuietCache, QuietSpan};
 
 // Former `Peripheral` trait removed — zero impls workspace-wide.
 // See `wrk_docs/2026.04.15 - HLD - RP2040 Peripheral Coverage V7.md`

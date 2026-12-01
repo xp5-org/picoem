@@ -251,6 +251,13 @@ impl TimerRegs {
         soonest
     }
 
+    /// The soonest fire cycle of any armed alarm, with or without INTE:
+    /// [`Self::poll_alarms`] changes TIMER state at no earlier master
+    /// cycle.
+    pub fn next_armed_fire_cycle(&self) -> Option<u64> {
+        (0..4).filter(|n| self.armed & (1 << n) != 0).filter_map(|n| self.alarm_fire_cycle[n]).min()
+    }
+
     // -------------------------------------------------------------------
     // Register dispatch
     // -------------------------------------------------------------------

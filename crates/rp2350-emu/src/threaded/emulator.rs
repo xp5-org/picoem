@@ -142,6 +142,10 @@ impl ThreadedEmulator {
             // The GPIO edge log is a single-threaded debug view; threaded runs do not log edges.
             gpio_edges: _,
             gpio_inline: _,
+            pin_out_log: _,
+            pin_out_last: _,
+            pin_sio_start: _,
+            pio_flow_log: _,
             shutdown_requested,
         } = emu;
         // ThreadedEmulator currently only supports the Arm arm — RISC-V
@@ -230,6 +234,8 @@ impl ThreadedEmulator {
             pending_cache_invalidations: _,
             code_pages: _, // Serial-path SMC filter; workers keep their own queue
             deadline_quanta: _, // Serial-only scheduling option
+            sio_out_log: _, // Serial-only edge log
+            sio_out_last: _,
             pending_invalidation_regions: _,
             last_fetch_addr: _,
             warned_addrs: _,
@@ -247,6 +253,12 @@ impl ThreadedEmulator {
             usbctrl,
             warned_clk_enable_clear: _,
             reservation: _,
+            // Threaded runs do not time XIP accesses: every one costs a cycle.
+            xip: _,
+            xip_now: _,
+            ifetch: _,
+            pio_sync: _,
+            pio_done: _,
         } = bus;
 
         let shared_mem = Arc::new(SharedMemory::from_memory(

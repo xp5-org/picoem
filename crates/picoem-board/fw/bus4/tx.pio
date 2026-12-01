@@ -1,0 +1,19 @@
+; Send side of the bus, state machine 1 of PIO0.
+; Pins: OUT_BASE D0 for 8 pins, SET_BASE and SIDESET_BASE STB. Autopull at 32 bits.
+; Takes a byte count minus one, drives D and STB, puts out one byte per 6 clocks with STB high
+; for clocks 3 to 5 of each byte, then releases D and STB.
+.program bus_tx
+.pio_version 1
+.side_set 1
+.wrap_target
+    pull block          side 0
+    out x, 32           side 0
+    mov pindirs, ~null  side 0
+    set pindirs, 1      side 0
+byte:
+    out pins, 8         side 0 [1]
+    nop                 side 1 [2]
+    jmp x-- byte        side 0
+    set pindirs, 0      side 0
+    mov pindirs, null   side 0
+.wrap

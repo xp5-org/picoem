@@ -193,6 +193,13 @@ impl AdcRegs {
             && self.intr == 0
     }
 
+    /// Whether [`Self::tick`] changes no state, whatever the cycle count:
+    /// no conversion runs and none is asked for. Its line is then a level
+    /// that only a register write moves.
+    pub fn ticks_nothing(&self) -> bool {
+        self.conversion_remaining.is_none() && (self.cs & (CS_START_ONCE | CS_START_MANY)) == 0
+    }
+
     /// DREQ: FIFO level crosses `FCS.THRESH` with `FCS.DREQ_EN` set.
     /// Phase 4 DMA TREQ `DREQ_ADC` consults this — firmware that wants
     /// DMA'd samples writes `FCS.EN=1, DREQ_EN=1, THRESH=n` and the DMA

@@ -1,0 +1,9 @@
+; Token edge detector, state machine 2 of PIO0. TOK_IN is GPIO10 and toggles once per pass.
+; Each edge raises IRQ 1 and waits until the CPU has passed the token on and cleared the flag.
+.program bus_tok
+.wrap_target
+    wait 1 gpio 10
+    irq wait 1
+    wait 0 gpio 10
+    irq wait 1
+.wrap

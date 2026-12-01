@@ -39,6 +39,7 @@ pub mod ticks;
 pub mod timer;
 pub mod trng;
 pub mod uart;
+pub mod xip_timing;
 pub mod usb;
 pub mod watchdog;
 

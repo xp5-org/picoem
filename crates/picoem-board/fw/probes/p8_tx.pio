@@ -1,0 +1,11 @@
+; P8 send side, state machine 0 of PIO0 at a clock divisor of 1. OUT_BASE GP0 with 2 pins: GP0
+; the data and GP1 SYNC, both set together from one 2-bit symbol every 4 clocks. Autopull at 32
+; bits, shift right, 16 symbols a word, least significant symbol first. Both pins are set low
+; before they become outputs.
+.program p8_tx
+.pio_version 1
+    set pins, 0
+    set pindirs, 3
+.wrap_target
+    out pins, 2    [3]
+.wrap

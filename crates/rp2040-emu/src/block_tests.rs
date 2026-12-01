@@ -227,12 +227,15 @@ fn idle_tracking_matches_interpreter_with_blocks() {
             st.cvr = 0;
             st.csr = 0b111;
             e.run(400_000).unwrap();
-            runs.push((state(&e), e.idle.skipped_cycles[0], e.cores[0].regs.r[0], e.blocks.stats.chained));
+            runs.push((state(&e), e.idle.skipped_cycles[0], e.cores[0].regs.r[0], e.blocks.stats.chained, format!("{:?}", e.idle.stats[0])));
         }
-        let (s0, skip0, ..) = &runs[0];
+        let (s0, skip0, _, _, det0) = &runs[0];
         assert!(*skip0 > 0, "q {q}: the poll was never skipped");
-        for (i, (s, skip, _, _)) in runs.iter().enumerate() {
+        for (i, (s, skip, _, _, det)) in runs.iter().enumerate() {
             assert!(s == s0 && skip == skip0, "q {q} mode {:?}: {:?} vs {:?}, skipped {skip} vs {skip0}", modes[i], s.0, s0.0);
+            // The detector makes each loop-head visit once in every mode,
+            // the settling visit after the handler's return included.
+            assert!(det == det0, "q {q} mode {:?}: {det} vs {det0}", modes[i]);
         }
         if cfg!(feature = "jit") {
             assert!(runs[3].3 > 0, "q {q}: no chained blocks");
@@ -326,6 +329,114 @@ fn watch_tracking_matches_interpreter_with_blocks() {
                     assert!(tracked > 0, "q {q}: compiled code never tracked an access");
                 }
             }
+        }
+    }
+}
+
+/// MRS, CPSID i and DMB do not end a block: a spinlock-style critical
+/// section with loads and stores around them runs inside one block, and
+/// MSR ends it. Every mode leaves the interpreter's state, PRIMASK
+/// included, at quanta that end inside the section.
+#[test]
+fn critical_section_ops_stay_in_block() {
+    let prog = [
+        0xF3EF, 0x8510, // mrs r5, PRIMASK
+        0xB672, //         cpsid i
+        0x6810, //         ldr r0, [r2]
+        0xF3BF, 0x8F5F, // dmb sy
+        0x3001, //         adds r0, #1
+        0x6010, //         str r0, [r2]
+        0xF3EF, 0x8610, // mrs r6, PRIMASK   reads 1
+        0x1980, //         adds r0, r0, r6
+        0x6050, //         str r0, [r2, #4]
+        0xF3BF, 0x8F4F, // dsb sy
+        0xF385, 0x8810, // msr PRIMASK, r5
+        0x3401, //         adds r4, #1
+        0xE7ED, //         b PROG
+    ];
+    let mut regs = [0u32; 16];
+    regs[2] = DATA;
+    regs[13] = 0x2000_8000;
+    let mut modes = vec![(BlockMode::On, false), (BlockMode::Check, false)];
+    if cfg!(feature = "jit") {
+        modes.extend([(BlockMode::On, true), (BlockMode::Check, true)]);
+    }
+    for q in [1, 3, 7, 64, 512] {
+        for &(mode, jit) in &modes {
+            let (a, b) = run_pair_jit(&prog, q, &regs, &[0, 0], 30_000, mode, jit);
+            assert!(state(&a) == state(&b), "q {q} mode {mode:?} jit {jit}: {:?} vs {:?}", state(&a).0, state(&b).0);
+            assert!(a.cores[0].regs.r[4] > 500 && a.cores[0].regs.r[6] == 1, "the section did not run: {:?}", a.cores[0].regs.r);
+            if q == 512 {
+                let st = &b.blocks.stats;
+                assert!(st.ops > 5 * st.runs, "q {q} mode {mode:?}: {} ops in {} runs, the section was split", st.ops, st.runs);
+            }
+        }
+    }
+}
+
+/// The idle detector's state after every quantum, against the interpreter:
+/// the settling state, the live snapshot and the counters. The handler
+/// sits below the main code, so its entry is the loop-head visit that
+/// drops the snapshot and its return leaves none: the first backward
+/// branch after the return is then a settling visit, which a chain makes
+/// itself. When the chain stops right after it, on the budget or a block
+/// not yet compiled, the caller must not make the visit again: the second
+/// one would find the core back at its settling head and end the settling.
+#[test]
+fn detector_state_matches_interpreter_each_quantum() {
+    let mut prog = vec![0x2601, 0x6016, 0x4770]; // handler: movs r6, #1; str r6, [r2]; bx lr
+    prog.resize(0x20, 0x46C0);
+    prog.extend([
+        0x6811, // 1040: ldr r1, [r2]     poll
+        0x2900, // 1042: cmp r1, #0
+        0xD0FC, // 1044: beq poll
+        0x2100, // 1046: movs r1, #0
+        0x6011, // 1048: str r1, [r2]
+        0x2000, // 104A: movs r0, #0
+    ]);
+    // work: twenty plain adds, so the block needs most of a short quantum.
+    prog.extend([0x3001; 20]);
+    prog.extend([
+        0x28C8, // 1074: cmp r0, #200
+        0xD1E9, // 1076: bne work, 104C
+        0xE7E2, // 1078: b poll, 1040
+    ]);
+    let mut regs = [0u32; 16];
+    regs[2] = DATA;
+    regs[13] = 0x2000_8000;
+    let mut modes = vec![(BlockMode::Off, false), (BlockMode::On, false)];
+    if cfg!(feature = "jit") {
+        modes.push((BlockMode::On, true));
+    }
+    for q in [48u32, 64, 512] {
+        let mut traces: Vec<Vec<String>> = Vec::new();
+        let mut chained = 0;
+        for &(mode, jit) in &modes {
+            let mut e = setup_jit(&prog, q, mode, jit, &regs, &[0]);
+            e.cores[0].regs.set_pc(PROG + 0x40);
+            e.idle.enabled = true;
+            e.bus.write32(0x2000_0000 + 15 * 4, PROG | 1);
+            let st = &mut e.bus.systicks[0];
+            st.rvr = 2999;
+            st.cvr = 0;
+            st.csr = 0b111;
+            let mut t = Vec::new();
+            for _ in 0..(300_000 / q) {
+                e.run(q as u64).unwrap();
+                let snap = e.idle.snap[0].as_ref().map(|s| (s.pc, s.cycles));
+                t.push(format!("{:?} {:?} {:?} {} {}", e.idle.settle[0], snap, e.idle.stats[0], e.idle.skipped_cycles[0], e.cores[0].cycles));
+            }
+            chained = e.blocks.stats.chained;
+            traces.push(t);
+        }
+        assert!(traces[0].iter().any(|l| l.starts_with("Some")), "q {q}: the core never settled");
+        for (i, t) in traces.iter().enumerate() {
+            if let Some(k) = (0..t.len()).find(|&k| t[k] != traces[0][k]) {
+                panic!("q {q} mode {:?} quantum {k}: {} vs {}", modes[i], t[k], traces[0][k]);
+            }
+        }
+        if cfg!(feature = "jit") {
+            assert!(chained > 0, "q {q}: no chained blocks");
         }
     }
 }

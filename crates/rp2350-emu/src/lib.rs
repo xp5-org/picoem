@@ -324,6 +324,15 @@ impl Cores {
 /// snapshot (useful for pre-run harness setup) but the hot-path state
 /// lives inside `threaded`; callers must use [`Self::run_quantum`] /
 /// [`Self::run`] and should not inspect `cores` / `bus` mid-run.
+/// The per-quantum logs `Emulator::arm_quantum_logs` arms and the state they start from.
+struct QuantumLogs {
+    inline_log: bool,
+    pin_log: bool,
+    pin_pads_pre: Vec<(u32, u32)>,
+    pads_pre: Vec<(u32, u32)>,
+    pwm_pre: u64,
+}
+
 pub struct Emulator {
     pub cores: Cores,
     pub bus: Bus,
@@ -413,6 +422,14 @@ pub struct Emulator {
     /// True while a quantum's pin changes are logged by [`Self::merge_gpio_edges`] instead of
     /// by `update_gpio`.
     gpio_inline: bool,
+    /// Pin outputs of GPIO0..31 as `(cycle, out, oe)`, off until [`Self::pin_out_log_enable`].
+    pin_out_log: Option<Vec<(u64, u32, u32)>>,
+    /// PIO state machine flow states as `(cycle, block, sm, state)`, off until
+    /// [`Self::pio_flow_log_enable`].
+    pio_flow_log: Option<Vec<(u64, u8, u8, u16)>>,
+    /// The last `(out, oe)` in `pin_out_log`, and the SIO state the next quantum starts from.
+    pin_out_last: (u32, u32),
+    pin_sio_start: (u32, u32),
 }
 
 impl Emulator {
@@ -651,6 +668,26 @@ impl Emulator {
         self.bus.pending_invalidation_regions = 0;
     }
 
+    /// Turn the XIP cache and QMI timing on or off. Off charges every XIP access one cycle.
+    /// The Threaded model never times XIP accesses.
+    pub fn set_xip_timing(&mut self, on: bool) {
+        self.bus.xip.enabled = on;
+    }
+
+    /// Load a QMI window 0 setup, as the bootrom and the SDK leave it, for a run that boots
+    /// without them.
+    pub fn qmi_preset(&mut self, p: crate::peripherals::xip_timing::QmiPreset) {
+        let (timing, rfmt, rcmd) = p.m0();
+        self.bus.qmi_regs[0x0C / 4] = timing;
+        self.bus.qmi_regs[0x10 / 4] = rfmt;
+        self.bus.qmi_regs[0x14 / 4] = rcmd;
+    }
+
+    /// XIP cache hits and misses, QMI transfers by kind and the stall they cost.
+    pub fn xip_stats(&self) -> crate::peripherals::xip_timing::XipStats {
+        self.bus.xip.stats
+    }
+
     /// Advance the system by one quantum. Each core runs atomically —
     /// instruction-at-a-time — until its per-core cycle count catches up
     /// with the quantum's target. Peripherals tick the full quantum at
@@ -748,6 +785,8 @@ impl Emulator {
         // of SIO_GPIO_IN in this quantum sees the freshly-composed view
         // instead of a one-quantum-stale value.
         self.update_gpio();
+        let logs = self.arm_quantum_logs();
+        self.bus.pio_done = self.clock.cycles;
 
         match &mut self.cores {
             Cores::Arm(cs) => step_pair_arm(cs, &mut self.bus, target),
@@ -777,7 +816,7 @@ impl Emulator {
         // uses `consumed` instead; rp2350_emu explicitly diverges because
         // the ARMv8-M dual-core contention model is disabled here
         // (CLAUDE.md "Bank contention model").
-        self.tick_peripherals(self.step_quantum);
+        self.tick_peripherals(self.step_quantum, logs);
         // RISC-V has no SysTick — the SysTick block lives on the M33 PPB.
         if self.cores.is_arm() {
             self.tick_systick();
@@ -1049,6 +1088,10 @@ impl Emulator {
             shutdown_requested: self.shutdown_requested,
             gpio_edges: self.gpio_edges.take(),
             gpio_inline: false,
+            pin_out_log: None,
+            pio_flow_log: None,
+            pin_out_last: (0, 0),
+            pin_sio_start: (0, 0),
         };
         self.threaded = Some(threaded::ThreadedEmulator::from_emulator(seeded));
         // Mark the flat fields as dead state — they now hold
@@ -1087,13 +1130,21 @@ impl Emulator {
         self.pending_panic_inject = Some(which);
     }
 
-    /// Advance peripherals by `cycles` virtual cycles. Called once at the
-    /// end of each quantum.
-    fn tick_peripherals(&mut self, cycles: u32) {
-        let gpio_pins = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
-            | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
+    /// Arms the per-quantum PIO pad, PWM edge and PIO flow logs before the cores run, so a PIO
+    /// block run early by `Bus::pio_sync` logs into them too, and takes the pad state they
+    /// start from.
+    fn arm_quantum_logs(&mut self) -> QuantumLogs {
+        let cycles = self.step_quantum;
         let inline_log = cycles > 1 && self.gpio_edges.is_some();
-        let t_start = self.clock.cycles.saturating_sub(cycles as u64);
+        let pin_log = self.pin_out_log.is_some();
+        let pin_pads_pre: Vec<(u32, u32)> = if pin_log {
+            for pio in self.bus.pio.iter_mut() {
+                pio.pad_log = Some(Vec::new());
+            }
+            self.bus.pio.iter().map(|p| (p.pad_out, p.pad_oe)).collect()
+        } else {
+            Vec::new()
+        };
         let (pads_pre, pwm_pre) = if inline_log {
             for pio in self.bus.pio.iter_mut() {
                 pio.pad_log = Some(Vec::new());
@@ -1104,16 +1155,31 @@ impl Emulator {
         } else {
             (Vec::new(), 0)
         };
-        let resets = self.bus.resets_state;
-        // PIO0/1/2 are gated by their RESETS bits — real hardware holds
-        // PIO inert while its reset line is asserted. RESET_PIO0..2 are
-        // contiguous (11, 12, 13), so `RESET_PIO0 + i` gives the bit
-        // for `pio[i]`.
-        for (i, pio) in self.bus.pio.iter_mut().enumerate() {
-            let bit = crate::bus::RESET_PIO0 + i as u8;
-            if (resets & (1u32 << bit)) == 0 {
-                pio.step_n_with_pins(cycles, gpio_pins);
+        if self.pio_flow_log.is_some() {
+            for pio in self.bus.pio.iter_mut() {
+                pio.stall_log = Some(Vec::new());
             }
+        }
+        QuantumLogs { inline_log, pin_log, pin_pads_pre, pads_pre, pwm_pre }
+    }
+
+    /// Advance peripherals by `cycles` virtual cycles. Called once at the
+    /// end of each quantum.
+    fn tick_peripherals(&mut self, cycles: u32, logs: QuantumLogs) {
+        let QuantumLogs { inline_log, pin_log, pin_pads_pre, pads_pre, pwm_pre } = logs;
+        let t_start = self.clock.cycles.saturating_sub(cycles as u64);
+        // PIO0/1/2 are gated by their RESETS bits — real hardware holds
+        // PIO inert while its reset line is asserted; `step_pio_to` skips
+        // a block in reset. With `pio_sync` the cores' PIO accesses have
+        // run the blocks part of the way; this runs the rest.
+        self.bus.step_pio_to(self.clock.cycles);
+        for (i, pio) in self.bus.pio.iter_mut().enumerate() {
+            if let (Some(log), Some(part)) = (self.pio_flow_log.as_mut(), pio.stall_log.take()) {
+                log.extend(part.into_iter().map(|(off, sm, st)| (t_start + off as u64, i as u8, sm, st)));
+            }
+        }
+        if pin_log {
+            self.log_pin_outputs(t_start, cycles, pin_pads_pre);
         }
         self.route_pio_irqs();
         self.update_gpio();
@@ -1128,6 +1194,72 @@ impl Emulator {
         if inline_log {
             self.merge_gpio_edges(t_start, cycles, pads_pre, pwm_pre);
         }
+    }
+
+    /// Turns on `Bus::pio_sync`: a core's access to a PIO block first runs the PIO up to the
+    /// cycle of the instruction making it, so the PIO acts on a FIFO write, an enable or a forced
+    /// instruction at that cycle, not from the start of the quantum. Off by default, the PIO runs
+    /// each quantum after both cores, which is exact only at a quantum of 1. M33 cores only.
+    pub fn pio_core_sync(&mut self, on: bool) {
+        self.bus.pio_sync = on;
+    }
+
+    /// Appends the pin output changes of the quantum that just ran to `pin_out_log`: the SIO
+    /// changes the cores logged at their own cycles and the PIO pad changes at theirs, composed
+    /// the way [`Self::update_gpio`] composes them. With `gpio_edges` also on, the PIO pad logs
+    /// stay in place for [`Self::merge_gpio_edges`].
+    fn log_pin_outputs(&mut self, t0: u64, cycles: u32, mut pads: Vec<(u32, u32)>) {
+        let mut sio = self.pin_sio_start;
+        let mut ev: Vec<(u64, usize, u32, u32)> = Vec::new();
+        for (cycle, out, oe) in self.bus.sio_out_log.as_mut().map(std::mem::take).unwrap_or_default() {
+            ev.push((cycle, usize::MAX, out, oe));
+        }
+        let keep = self.gpio_edges.is_some() && cycles > 1;
+        for (i, p) in self.bus.pio.iter_mut().enumerate() {
+            let log = if keep { p.pad_log.clone() } else { p.pad_log.take() };
+            for (off, out, oe) in log.unwrap_or_default() {
+                ev.push((t0 + off as u64, i, out, oe));
+            }
+        }
+        ev.sort_by_key(|e| e.0);
+        let mut k = 0;
+        while k < ev.len() {
+            let t = ev[k].0;
+            while k < ev.len() && ev[k].0 == t {
+                let (_, src, out, oe) = ev[k];
+                if src == usize::MAX { sio = (out, oe) } else { pads[src] = (out, oe) }
+                k += 1;
+            }
+            self.push_pin_out(t, sio, &pads);
+        }
+        sio = (self.bus.sio.gpio_out, self.bus.sio.gpio_oe);
+        let now: Vec<(u32, u32)> = self.bus.pio.iter().map(|p| (p.pad_out, p.pad_oe)).collect();
+        self.push_pin_out(t0 + cycles as u64, sio, &now);
+        self.pin_sio_start = sio;
+    }
+
+    /// Composes SIO and the PIO pads into GPIO0..31 `(out, oe)` and logs it at `t` if it changed.
+    fn push_pin_out(&mut self, t: u64, sio: (u32, u32), pads: &[(u32, u32)]) {
+        let (out, oe) = self.compose_pin_out(sio, pads);
+        if (out, oe) != self.pin_out_last {
+            self.pin_out_last = (out, oe);
+            if let Some(log) = self.pin_out_log.as_mut() {
+                log.push((t, out, oe));
+            }
+        }
+    }
+
+    /// GPIO0..31 `(out, oe)` for this SIO state and these PIO pads; a PIO block that enables a
+    /// pin overrides SIO and the blocks before it. `out` is 0 where `oe` is 0.
+    fn compose_pin_out(&self, sio: (u32, u32), pads: &[(u32, u32)]) -> (u32, u32) {
+        let (mut out, mut oe) = sio;
+        for (pio, &(po, pe)) in self.bus.pio.iter().zip(pads) {
+            let po = pio.local_to_physical_pins(po).0;
+            let pe = pio.local_to_physical_pins(pe).0;
+            out = (out & !pe) | (po & pe);
+            oe |= pe;
+        }
+        (out & oe, oe)
     }
 
     /// Route PIO IRQ flags to the NVIC via INT0_INTE / INT1_INTE masks.
@@ -1392,6 +1524,67 @@ impl Emulator {
         self.gpio_edges.as_mut().map(|l| l.take()).unwrap_or_default()
     }
 
+    /// Starts logging SIO GPIO_OUT and GPIO_OE: every change a core makes is kept with the
+    /// core's cycle count at the end of the instruction that made it, so the stamp does not
+    /// depend on the quantum. The state now is the first entry. Serial model only.
+    pub fn sio_out_log_enable(&mut self) {
+        let now = (self.bus.sio.gpio_out, self.bus.sio.gpio_oe);
+        self.bus.sio_out_last = now;
+        self.bus.sio_out_log = Some(vec![(self.clock.cycles, now.0, now.1)]);
+    }
+
+    /// Takes the `(cycle, gpio_out, gpio_oe)` entries logged so far, oldest first per core.
+    /// Entries of the two cores in one quantum are in core order, so sort by cycle to merge them.
+    pub fn sio_out_log_take(&mut self) -> Vec<(u64, u32, u32)> {
+        self.bus.sio_out_log.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Starts logging the outputs of GPIO0..31: every change of a pin's driven level or output
+    /// enable, from SIO or any PIO block, kept as `(cycle, out, oe)` at the cycle it was made,
+    /// whatever the quantum. `out` is 0 where `oe` is 0. The state now is the first entry. It
+    /// takes over the SIO output log, which then stays empty. PWM pins are not composed. Serial
+    /// model only.
+    pub fn pin_out_log_enable(&mut self) {
+        self.sio_out_log_enable();
+        self.bus.sio_out_log = Some(Vec::new());
+        self.pin_sio_start = (self.bus.sio.gpio_out, self.bus.sio.gpio_oe);
+        let pads: Vec<(u32, u32)> = self.bus.pio.iter().map(|p| (p.pad_out, p.pad_oe)).collect();
+        let (out, oe) = self.compose_pin_out(self.pin_sio_start, &pads);
+        self.pin_out_last = (out, oe);
+        self.pin_out_log = Some(vec![(self.clock.cycles, out, oe)]);
+    }
+
+    /// Takes the `(cycle, out, oe)` entries logged so far, in cycle order.
+    pub fn pin_out_log_take(&mut self) -> Vec<(u64, u32, u32)> {
+        self.pin_out_log.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The setup of GPIO `gpio`: FUNCSEL from IO_BANK0 CTRL, and the PADS_BANK0 pad register,
+    /// bit 0 slew fast, 1 schmitt, 2 pull down, 3 pull up, 5:4 drive, 6 input enable, 7 output
+    /// disable, 8 isolation.
+    pub fn gpio_setup(&self, gpio: usize) -> (u8, u16) {
+        ((self.bus.io_bank0.ctrl(gpio) & 0x1F) as u8, self.bus.pads_bank0.pad(gpio) as u16)
+    }
+
+    /// IO_BANK0 CTRL and PADS_BANK0 pad writes so far; `gpio_setup` can only differ after this
+    /// count changes.
+    pub fn gpio_setup_writes(&self) -> u64 {
+        self.bus.io_bank0.ctrl_writes() + self.bus.pads_bank0.writes()
+    }
+
+    /// Starts logging what every PIO state machine is doing, for a flow recorder: each change of
+    /// [`picoem_common::pio::PioBlock::sm_flow_state`] as `(cycle, block, sm, state)` at the cycle
+    /// after which it holds. Stalled states are the program counter of the stalled instruction.
+    /// It keeps PIO stepping cycle by cycle while a state machine runs. Serial model only.
+    pub fn pio_flow_log_enable(&mut self) {
+        self.pio_flow_log = Some(Vec::new());
+    }
+
+    /// The `(cycle, block, sm, state)` entries logged so far, in cycle order per block.
+    pub fn pio_flow_log(&self) -> &[(u64, u8, u8, u16)] {
+        self.pio_flow_log.as_deref().unwrap_or(&[])
+    }
+
     pub fn gpio_edge_log_dropped(&self) -> u64 {
         self.gpio_edges.as_ref().map_or(0, |l| l.dropped)
     }
@@ -1628,6 +1821,13 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
         while !asleep && cs[core_id].cycles < target {
             let pc0 = cs[core_id].regs.pc();
             let check = cs[core_id].step_serial(bus);
+            if let Some(log) = bus.sio_out_log.as_mut() {
+                let now = (bus.sio.gpio_out, bus.sio.gpio_oe);
+                if now != bus.sio_out_last {
+                    bus.sio_out_last = now;
+                    log.push((cs[core_id].cycles, now.0, now.1));
+                }
+            }
             let pc1 = cs[core_id].regs.pc();
             if pc1 < pc0 && cs[core_id].idle_skip {
                 // Backward branch: loop head. See CortexM33::idle_head_visit.
@@ -1707,6 +1907,13 @@ fn step_pair_riscv(cs: &mut [Hazard3; 2], bus: &mut Bus, target: u64) {
         // for MMIO-trace attribution and per-core bus-fault routing.
         while !cs[core_id].is_halted() && cs[core_id].cycles() < target {
             cs[core_id].step(bus);
+            if let Some(log) = bus.sio_out_log.as_mut() {
+                let now = (bus.sio.gpio_out, bus.sio.gpio_oe);
+                if now != bus.sio_out_last {
+                    bus.sio_out_last = now;
+                    log.push((cs[core_id].cycles(), now.0, now.1));
+                }
+            }
         }
     }
 }
@@ -1867,6 +2074,10 @@ impl EmulatorBuilder {
             shutdown_requested: false,
             gpio_edges: None,
             gpio_inline: false,
+            pin_out_log: None,
+            pio_flow_log: None,
+            pin_out_last: (0, 0),
+            pin_sio_start: (0, 0),
         };
         Ok(emu)
     }

@@ -1,0 +1,19 @@
+; P7 send side, state machine 0 of PIO0 at a clock divisor of 1. OUT_BASE GP0 with 8 pins for
+; the data, SET_BASE GP8 with 1 pin for the strobe. Every pin's output value is set low before
+; its direction, as the SDK does, since the value latch's reset state is not relied on. The
+; first FIFO word sets the data pins to outputs; after it each byte goes out on D0 to D7 four
+; clocks before the strobe rises, and stays for the eight clocks the strobe is high and one after
+; it falls: 13 clocks a byte.
+; Autopull at 32 bits, shift right, so a word goes out least significant byte first; with the
+; FIFO empty the strobe stays low.
+.program p7_tx
+.pio_version 1
+    set pins, 0
+    set pindirs, 1
+    mov pins, null
+    out pindirs, 32
+.wrap_target
+    out pins, 8    [3]
+    set pins, 1    [7]
+    set pins, 0
+.wrap

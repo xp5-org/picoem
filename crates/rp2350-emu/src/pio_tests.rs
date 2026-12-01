@@ -970,3 +970,39 @@ fn pio_narrow_writes_to_sm_instr_dont_force_execute() {
         "last_insn must be unchanged (no force-execute happened)"
     );
 }
+
+/// A core enables a PIO program after a delay loop; the program drives GPIO0 high. With
+/// `pio_core_sync` the edge lands on the same cycle at a 4096-cycle quantum as at a quantum of
+/// 1; without it the PIO runs the whole quantum from its start, so the edge comes early.
+#[test]
+fn pio_core_sync_puts_a_pio_edge_at_its_cycle_whatever_the_quantum() {
+    let first_edge = |quantum: u32, sync: bool| -> u64 {
+        let mut emu = EmulatorBuilder::new(Config::default()).step_quantum(quantum).build().unwrap();
+        release_pio(&mut emu, 0);
+        // set pins 0; set pindirs 1; set pins 1; jmp 3
+        pio_load_program(&mut emu, &[0xE000, 0xE081, 0xE001, 0x0003]);
+        pio_write(&mut emu, 0x0DC, 1 << 26); // SM0 PINCTRL: SET_BASE 0, SET_COUNT 1
+        // subs r2, #1; bne 0; str r1, [r0]; b .
+        emu.load_image(0x2000_0000, &[0x01, 0x3A, 0xFD, 0xD1, 0x01, 0x60, 0xFE, 0xE7]);
+        emu.core_mut(1).halt();
+        let c = emu.core_mut(0);
+        c.regs.r[0] = PIO0_BASE;
+        c.regs.r[1] = 1;
+        c.regs.r[2] = 100;
+        c.regs.r[13] = 0x2008_0000;
+        c.regs.set_pc(0x2000_0000);
+        emu.pio_core_sync(sync);
+        emu.pin_out_log_enable();
+        let mut log = Vec::new();
+        while emu.clock.cycles < 8192 {
+            emu.step().unwrap();
+            log.extend(emu.pin_out_log_take());
+        }
+        log.iter().find(|e| e.1 & 1 != 0).expect("GPIO0 goes high").0
+    };
+    let exact = first_edge(1, false);
+    assert!(exact > 200, "the edge follows the delay loop: cycle {exact}");
+    assert_eq!(first_edge(1, true), exact);
+    assert_eq!(first_edge(4096, true), exact, "with pio_core_sync the quantum does not move the edge");
+    assert!(first_edge(4096, false) < exact, "without it the PIO starts at the quantum start");
+}

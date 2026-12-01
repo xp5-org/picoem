@@ -205,6 +205,12 @@ impl SpiRegs {
         self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.ris == 0
     }
 
+    /// Whether [`Self::tick`] changes nothing and raises no line, whatever
+    /// the cycle count: nothing is being shifted out.
+    pub fn ticks_nothing(&self) -> bool {
+        !self.is_enabled() || self.tx_fifo.is_empty()
+    }
+
     /// DREQ: TX FIFO has room and the peripheral is enabled. Phase 4
     /// DMA TREQ matrix consults this for `SPI0_TX` / `SPI1_TX`.
     #[inline]

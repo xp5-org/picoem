@@ -81,6 +81,8 @@ pub struct IoBank0Regs {
     /// writes so `Emulator::update_gpio` can route PWM outputs without
     /// scanning 48 CTRL words every quantum.
     pwm_pins: u64,
+    /// CTRL writes so far, so an observer rescans only after one.
+    ctrl_writes: u64,
 }
 
 /// FUNCSEL value that routes a pin to its PWM channel, F4 on RP2350.
@@ -91,6 +93,16 @@ impl IoBank0Regs {
     #[inline]
     pub fn pwm_pins(&self) -> u64 {
         self.pwm_pins
+    }
+
+    /// CTRL of GPIO `gpio`, FUNCSEL in bits 4:0; 0 past the last GPIO.
+    pub fn ctrl(&self, gpio: usize) -> u32 {
+        self.ctrl.get(gpio).copied().unwrap_or(0)
+    }
+
+    /// CTRL writes so far.
+    pub fn ctrl_writes(&self) -> u64 {
+        self.ctrl_writes
     }
 
     pub fn new() -> Self {
@@ -104,11 +116,15 @@ impl IoBank0Regs {
             dormant_wake_inte: [0; INT_GROUP_COUNT],
             dormant_wake_intf: [0; INT_GROUP_COUNT],
             pwm_pins: 0,
+            ctrl_writes: 0,
         }
     }
 
+    /// Back to reset values; a reset counts as a CTRL write.
     pub fn reset(&mut self) {
+        let w = self.ctrl_writes + 1;
         *self = Self::new();
+        self.ctrl_writes = w;
     }
 
     /// Decode an offset into `(gpio, field)` if it lands in the per-GPIO
@@ -195,6 +211,7 @@ impl IoBank0Regs {
                     let mut stored = self.ctrl[gpio];
                     apply_alias_rmw(&mut stored, value, alias);
                     self.ctrl[gpio] = stored;
+                    self.ctrl_writes += 1;
                     if stored & 0x1F == FUNCSEL_PWM {
                         self.pwm_pins |= 1u64 << gpio;
                     } else {

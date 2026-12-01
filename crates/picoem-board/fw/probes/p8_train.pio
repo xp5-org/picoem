@@ -1,0 +1,9 @@
+; P8 receive side, training pass, state machine 0 of PIO0 at a clock divisor of 1, IN_BASE GP0.
+; Once it sees SYNC high it samples the data pin on every clock, 4 samples a bit, so the CPU can
+; find which of the 4 sample offsets reads the training pattern clean. Autopush at 32 bits.
+.program p8_train
+.pio_version 1
+    wait 1 pin 1
+.wrap_target
+    in pins, 1
+.wrap

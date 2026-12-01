@@ -165,7 +165,7 @@ pub(crate) struct Op {
 impl Op {
     #[inline(always)]
     fn len(&self) -> u32 {
-        if self.k == K::Bl || (matches!(self.k, K::Interp | K::InterpEnd) && self.m != 0) { 4 } else { 2 }
+        if self.k == K::Bl || (matches!(self.k, K::Interp | K::InterpEnd | K::Nop) && self.m != 0) { 4 } else { 2 }
     }
 }
 
@@ -188,6 +188,10 @@ pub(crate) struct Block {
     /// the cycles of the plain ops before the first checkpoint.
     #[cfg(feature = "jit")]
     pub entry_need: u64,
+    /// Unique per build, 0 for an empty slot: a compile finished off the
+    /// emulator thread is installed only into the block it was asked for.
+    #[cfg(feature = "jit")]
+    id: u64,
 }
 
 /// The cycles of an op that never ends a compiled block early on the
@@ -225,14 +229,6 @@ pub(crate) fn plain_cycles(op: &Op) -> Option<u64> {
         K::Bl => Some(4),
         _ => Some(1),
     }
-}
-
-/// A run of `b` that stopped after `done` ops left it through a branch
-/// before its last op. Branches are plain, so no budget or exit-flag stop
-/// ends a run on one.
-#[cfg(feature = "jit")]
-fn side_exit(b: &Block, done: usize) -> bool {
-    done > 0 && done < b.ops.len() && b.ops[done - 1].k == K::BCond
 }
 
 /// For each op of `ops`, the cycles of the plain ops that follow it up to
@@ -279,11 +275,37 @@ impl Block {
             chain,
             #[cfg(feature = "jit")]
             entry_need,
+            #[cfg(feature = "jit")]
+            id: 0,
         }
     }
 
+    /// An empty slot; allocates nothing, as `run_block` makes one per run.
+    #[inline(always)]
     fn empty() -> Self {
-        Self::new(u32::MAX, 0, Box::new([]))
+        Self {
+            pc: u32::MAX,
+            end: 0,
+            ops: Box::new([]),
+            #[cfg(feature = "jit")]
+            runs: 0,
+            #[cfg(feature = "jit")]
+            code: None,
+            #[cfg(feature = "jit")]
+            chain: false,
+            #[cfg(feature = "jit")]
+            entry_need: 0,
+            #[cfg(feature = "jit")]
+            id: 0,
+        }
+    }
+
+    /// The parts the code generator reads, for a compile on another thread.
+    #[cfg(feature = "jit")]
+    fn for_compile(&self) -> Self {
+        let mut b = Self::new(self.pc, self.end, self.ops.clone());
+        b.id = self.id;
+        b
     }
 }
 
@@ -327,7 +349,8 @@ pub struct BlockStats {
     /// Slow-path accesses from compiled code: loads and stores with the
     /// fast path off, to SRAM pages it skips, and outside SRAM.
     pub jit_slow: [u64; 6],
-    /// Compiled-code fast accesses that called the idle-tracking hooks.
+    /// Calls of the idle-tracking hook from compiled code: TIMER reads, and
+    /// fast SRAM accesses that found the access buffer full.
     pub jit_tracked: u64,
 }
 
@@ -348,6 +371,15 @@ pub(crate) struct ChainCtl<'a> {
     pub busy: &'a [(u32, u64)],
     /// The master clock at the chain's start.
     pub clock: u64,
+    /// The core's own cycle count at the chain's start.
+    pub core_cycles: u64,
+    /// The settling state after an exception, `IdleSkip::settle`; the chain
+    /// makes the visits that only set or keep it, and leaves it here.
+    pub settle: Option<(u32, u64)>,
+    /// The chain made the visit for its last block's backward branch and
+    /// then stopped before the next block. A settling visit is not
+    /// idempotent, so the caller must not make it again.
+    pub visited: bool,
 }
 
 /// What one block run did.
@@ -384,6 +416,28 @@ pub struct Blocks {
     /// The host has no code generator.
     #[cfg(feature = "jit")]
     no_backend: bool,
+    /// Compile on a worker thread while the block runs on the micro-op
+    /// loop, instead of on the emulator thread at its hot run. Compiled
+    /// code does what the micro-op loop does, so only the speed differs.
+    /// Off in check mode and in unit-test builds, where compiles stay on
+    /// the emulator thread so every run compiles at the same point;
+    /// `PICOEM_JIT_ASYNC=0` turns it off.
+    #[cfg(feature = "jit")]
+    pub jit_async: bool,
+    #[cfg(feature = "jit")]
+    worker: Option<jit::Worker>,
+    /// Id of the next block built.
+    #[cfg(feature = "jit")]
+    next_id: u64,
+    /// The cells compiled code links its exits through, made with the
+    /// first compile.
+    #[cfg(feature = "jit")]
+    links: Option<std::sync::Arc<jit::LinkArena>>,
+    /// What a [`jit::Link`] must hold to be followed. It moves on when a
+    /// block is evicted or the code memory is dropped, which puts every
+    /// link out of date at once; never 0 or `u64::MAX`.
+    #[cfg(feature = "jit")]
+    link_epoch: u64,
 }
 
 impl Default for Blocks {
@@ -400,6 +454,16 @@ impl Default for Blocks {
             backend: None,
             #[cfg(feature = "jit")]
             no_backend: false,
+            #[cfg(feature = "jit")]
+            jit_async: !cfg!(test) && std::env::var("PICOEM_JIT_ASYNC").map_or(true, |v| v != "0"),
+            #[cfg(feature = "jit")]
+            worker: None,
+            #[cfg(feature = "jit")]
+            next_id: 1,
+            #[cfg(feature = "jit")]
+            links: None,
+            #[cfg(feature = "jit")]
+            link_epoch: 1,
         }
     }
 }
@@ -418,10 +482,15 @@ fn slot(pc: u32) -> usize {
 }
 
 impl Blocks {
+
     /// Drops every block of both cores.
     pub fn clear(&mut self) {
         for c in &mut self.cache {
             c.clear();
+        }
+        #[cfg(feature = "jit")]
+        {
+            self.link_epoch += 1;
         }
     }
 
@@ -441,6 +510,10 @@ impl Blocks {
                     if b.pc == pc && h < b.end {
                         *b = Block::empty();
                         self.stats.evicted += 1;
+                        #[cfg(feature = "jit")]
+                        {
+                            self.link_epoch += 1;
+                        }
                     }
                     pc += 2;
                 }
@@ -457,21 +530,73 @@ impl Blocks {
         if c[i].pc == pc {
             return Some(i);
         }
-        let b = build(bus, pc)?;
+        #[allow(unused_mut)]
+        let mut b = build(bus, pc)?;
+        #[cfg(feature = "jit")]
+        {
+            b.id = self.next_id;
+            self.next_id += 1;
+        }
         self.stats.built += 1;
         c[i] = b;
         Some(i)
     }
 
+    /// Installs the compiles the worker has finished.
+    #[cfg(feature = "jit")]
+    fn collect(&mut self) {
+        let Some(w) = self.worker.as_mut() else { return };
+        while let Some(d) = w.poll() {
+            let b = &mut self.cache[d.core][d.slot];
+            if b.id != d.id {
+                continue;
+            }
+            b.code = d.code;
+            if d.code.is_some() {
+                self.stats.compiled += 1;
+            }
+        }
+    }
+
     /// Counts a run of block `i` and compiles it once hot.
     #[cfg(feature = "jit")]
     fn heat(&mut self, core: usize, i: usize) {
+        if self.worker.as_ref().is_some_and(|w| w.pending > 0) {
+            self.collect();
+        }
         let b = &mut self.cache[core][i];
         if b.code.is_some() || b.runs > JIT_HOT || self.no_backend {
             return;
         }
         b.runs += 1;
         if b.runs < JIT_HOT {
+            return;
+        }
+        if self.jit_async && self.mode != BlockMode::Check {
+            // Asked once; the block keeps running on the micro-op loop
+            // until the code arrives.
+            let w = self.worker.get_or_insert_with(jit::Worker::spawn);
+            if w.sent >= jit::JIT_MAX_BLOCKS {
+                // The worker drops its code memory on the reset, so every
+                // pointer into it goes first; compiles in flight are lost
+                // with it, so every block starts counting again.
+                for c in &mut self.cache {
+                    for b in c.iter_mut() {
+                        b.code = None;
+                        b.runs = 0;
+                    }
+                }
+                w.reset();
+                self.stats.jit_resets += 1;
+                self.link_epoch += 1;
+                if let Some(l) = &self.links {
+                    l.reset();
+                }
+            }
+            let links = self.links.get_or_insert_with(jit::LinkArena::new).clone();
+            let b = &mut self.cache[core][i];
+            b.runs = JIT_HOT + 1;
+            w.send(core, i, b.for_compile(), core == 0, links);
             return;
         }
         if self.backend.as_ref().is_some_and(|j| j.compiled >= jit::JIT_MAX_BLOCKS) {
@@ -485,9 +610,13 @@ impl Blocks {
             }
             self.backend = None;
             self.stats.jit_resets += 1;
+            self.link_epoch += 1;
+            if let Some(l) = &self.links {
+                l.reset();
+            }
         }
         if self.backend.is_none() {
-            match jit::Jit::new() {
+            match jit::Jit::new(false) {
                 Some(j) => self.backend = Some(Box::new(j)),
                 None => {
                     self.no_backend = true;
@@ -496,8 +625,9 @@ impl Blocks {
             }
         }
         let jit = self.backend.as_mut().expect("backend");
+        let links = self.links.get_or_insert_with(jit::LinkArena::new);
         let b = &mut self.cache[core][i];
-        b.code = jit.compile(b, core == 0);
+        b.code = jit.compile(b, core == 0, links);
         if b.code.is_some() {
             self.stats.compiled += 1;
         } else {
@@ -590,6 +720,16 @@ pub(crate) fn lower(hw0: u16, hw1: u16, pc: u32, off: u16) -> Op {
             let target = pc.wrapping_add(4).wrapping_add(sign_extend(imm25, 25)) & !1;
             return mk(K::Bl, 0, 0, 0, target);
         }
+        // DMB and DSB do nothing here and take one cycle, as in
+        // `thumb32_misc_control`. MRS only reads a special register. None
+        // can make an exception pending, so the block goes on; ISB, which
+        // flushes the decode cache, and MSR, which may unmask, end it.
+        if hw0 == 0xF3BF && matches!(hw1 & 0xFFF0, 0x8F40 | 0x8F50) {
+            return mk(K::Nop, 0, 0, 1, 0);
+        }
+        if hw0 & 0xFFE0 == 0xF3E0 && hw0 & 0xF == 0xF && hw1 & 0xF000 == 0x8000 {
+            return interp(false, true);
+        }
         return interp(true, true);
     }
     let o = hw0;
@@ -681,6 +821,8 @@ pub(crate) fn lower(hw0: u16, hw1: u16, pc: u32, off: u16) -> Op {
             },
             0b1100 | 0b1101 if o & 0x100 == 0 => mk(K::Pop, 0, 0, 0, imm8),
             0b1111 if o & 0xF == 0 && !matches!((o >> 4) & 0xF, 2..=4) => mk(K::Nop, 0, 0, 0, 0),
+            // CPSID i masks interrupts, so it cannot make one takeable.
+            0b0110 if o == 0xB672 => interp(false, false),
             _ => interp(true, false),
         },
         0b11000 => mk(K::Stm, 0, r8, 0, imm8),
@@ -887,7 +1029,7 @@ impl CortexM0Plus {
     /// a backward branch to a head whose visit would not be a no-op.
     #[cfg(feature = "jit")]
     #[inline(never)]
-    pub(crate) fn run_chain(&mut self, bus: &mut Bus, blocks: &mut Blocks, budget: u64, ctl: &ChainCtl<'_>) -> Option<Exit> {
+    pub(crate) fn run_chain(&mut self, bus: &mut Bus, blocks: &mut Blocks, budget: u64, ctl: &mut ChainCtl<'_>) -> Option<Exit> {
         let core = self.core_id as usize;
         // With idle tracking live fast accesses call the tracking hooks
         // themselves; with `ctl.snap` set the chain ends at the backward
@@ -897,6 +1039,23 @@ impl CortexM0Plus {
             blocks.stats.chain_stops[0] += 1;
             return None;
         }
+        // The loop's tests for the first block, made before the state is
+        // built: about half the calls stop here.
+        {
+            let pc = self.regs.r[15];
+            let b = &blocks.cache[core][slot(pc)];
+            let pending = bus.ppb[core].icsr & (1 << 28 | 1 << 26) != 0 || bus.nvics[core].pending_and_enabled() != 0;
+            if b.code.is_none() || b.pc != pc || pending {
+                blocks.stats.chain_stops[if pending { 2 } else { 1 }] += 1;
+                return None;
+            }
+            if budget <= b.entry_need {
+                blocks.stats.chain_stops[4] += 1;
+                return None;
+            }
+        }
+        // Code is compiled only once the trampoline exists.
+        let enter = jit::enter()?;
         let mut cx = Ctx {
             #[cfg(feature = "jit")]
             slow_kind: [0; 6],
@@ -928,18 +1087,36 @@ impl CortexM0Plus {
                 timer_ok: 0,
                 timer: [0; 2],
                 track: 0,
+                raw: (*busp).idle.raw.0.as_mut_ptr(),
+                raw_len: &raw mut (*busp).idle.raw_len,
+                end: 0,
+                epoch: blocks.link_epoch,
+                site: std::ptr::null_mut(),
+                lcycles: 0,
+                lops: 0,
+                lruns: 0,
+                back: (ctl.track && ctl.snap.is_none()) as u32,
+                busy: ctl.busy.as_ptr(),
+                exc: &raw const (*busp).idle.exception,
+                now0: 0,
             }
         };
         st.set_mode(bus, true);
         let (mut total, mut runs, mut ops, mut last_pc, mut last_cycles) = (0u64, 0u64, 0u64, 0u32, 0u64);
+        // An exception becomes pending between two blocks of a chain only
+        // through a store outside SRAM, which sets the exit flag, or an
+        // executor instruction, so the test is made at the start and after
+        // a block that ended in one.
+        let mut test_pending = true;
         loop {
             // SAFETY: plain reads of the bus and core through the pointers
             // the state holds; no reference to either is live.
-            let (b, pending) = unsafe {
-                let bus = &*busp;
-                (&blocks.cache[core][slot((*me).regs.r[15])], bus.ppb[core].icsr & (1 << 28 | 1 << 26) != 0 || bus.nvics[core].pending_and_enabled() != 0)
-            };
             let pc = unsafe { (*me).regs.r[15] };
+            let b = &blocks.cache[core][slot(pc)];
+            let pending = test_pending && unsafe {
+                let bus = &*busp;
+                bus.ppb[core].icsr & (1 << 28 | 1 << 26) != 0 || bus.nvics[core].pending_and_enabled() != 0
+            };
             let f = match b.code {
                 Some(f) if b.pc == pc && !pending => f,
                 _ => {
@@ -952,20 +1129,41 @@ impl CortexM0Plus {
                 blocks.stats.chain_stops[4] += 1;
                 break;
             }
+            if !st.site.is_null() {
+                // The last block left through this link and the dispatcher
+                // goes on with `b`: from now on the exit calls it.
+                // SAFETY: the cell belongs to this emulator's arena, and
+                // only this thread touches what it holds.
+                unsafe {
+                    *st.site = jit::Link {
+                        epoch: blocks.link_epoch,
+                        code: f.get(),
+                        need: b.entry_need,
+                        back: (pc < last_pc) as u32,
+                        head: pc,
+                        slot: crate::busy_slot(pc) as u64,
+                    }
+                };
+                st.site = std::ptr::null_mut();
+            }
             st.blk = b;
+            st.now0 = ctl.clock + total;
+            (st.lcycles, st.lops, st.lruns) = (0, 0, 0);
+            ctl.visited = false;
             // SAFETY: `f` was compiled for `b`, and `st` is filled.
-            unsafe { f(&raw mut st) };
-            runs += 1;
-            ops += st.ops as u64;
-            total += st.acc;
+            unsafe { enter(&raw mut st, f.get()) };
+            runs += 1 + st.lruns as u64;
+            ops += st.ops as u64 + st.lops as u64;
+            total += st.acc + st.lcycles;
             last_pc = st.last_pc;
             last_cycles = st.last_cycles;
+            test_pending = st.end != jit::END_STATIC;
             let (faulted, pc1) = unsafe { ((*busp).bus_fault() || (*me).pending_fault.is_some(), (*me).regs.r[15]) };
             let stop = if cx.exit || faulted {
                 3
             } else if total >= budget {
                 4
-            } else if !(st.ops as usize == b.ops.len() && b.chain || side_exit(b, st.ops as usize)) {
+            } else if st.end == jit::END_STOP {
                 5
             } else {
                 0
@@ -979,10 +1177,26 @@ impl CortexM0Plus {
                 let no_op = match ctl.snap {
                     Some((pc, sp, lr)) => {
                         // SAFETY: plain reads, as above.
-                        let (r, dirty) = unsafe { (&(*me).regs.r, (*busp).idle.dirty) };
+                        let (r, dirty) = unsafe {
+                            (*busp).idle.settle();
+                            (&(*me).regs.r, (*busp).idle.dirty)
+                        };
                         !dirty && (pc1 != pc || r[13] != sp || r[14] != lr)
                     }
-                    None => ctl.fails_maxed || crate::is_busy_head(ctl.busy, pc1, now),
+                    None if ctl.fails_maxed || crate::is_busy_head(ctl.busy, pc1, now) => true,
+                    // `idle_settling`: the first head after an exception
+                    // starts settling, and until the core is back at it or
+                    // the settle time is over a visit takes no snapshot.
+                    None => {
+                        let cnow = ctl.core_cycles + total;
+                        // SAFETY: plain read, as above.
+                        if unsafe { (*busp).idle.exception } {
+                            ctl.settle = Some((pc1, cnow));
+                            true
+                        } else {
+                            matches!(ctl.settle, Some((h, t0)) if h != pc1 && cnow - t0 < crate::IDLE_SETTLE_CYCLES)
+                        }
+                    }
                 };
                 if !no_op {
                     blocks.stats.chain_stops[6] += 1;
@@ -995,6 +1209,7 @@ impl CortexM0Plus {
                     (*busp).idle.event = false;
                     (*busp).idle.exception = false;
                 }
+                ctl.visited = true;
             }
         }
         if runs == 0 {
@@ -1037,6 +1252,7 @@ impl CortexM0Plus {
     ) -> (Exit, Option<Upto>) {
         let fast = bus.jit_fast();
         let pages_ok = bus.jit_pages_ok() && !CHECK;
+        let enter = jit::enter().expect("code is compiled only once the trampoline exists");
         let mut cx = Ctx {
             #[cfg(feature = "jit")]
             slow_kind: [0; 6],
@@ -1070,12 +1286,24 @@ impl CortexM0Plus {
                 timer_ok: 0,
                 timer: [0; 2],
                 track: 0,
+                raw: (*busp).idle.raw.0.as_mut_ptr(),
+                raw_len: &raw mut (*busp).idle.raw_len,
+                end: 0,
+                epoch: u64::MAX,
+                site: std::ptr::null_mut(),
+                lcycles: 0,
+                lops: 0,
+                lruns: 0,
+                back: 0,
+                busy: std::ptr::null(),
+                exc: std::ptr::null(),
+                now0: 0,
             }
         };
         st.set_mode(bus, pages_ok);
         // SAFETY: `f` was compiled for a block with `blk`'s ops and takes a
         // filled `JitState`.
-        unsafe { f(&raw mut st) };
+        unsafe { enter(&raw mut st, f.get()) };
         let ipc = st.last_pc;
         self.current_instr_addr = ipc;
         bus.set_active_pc(ipc);

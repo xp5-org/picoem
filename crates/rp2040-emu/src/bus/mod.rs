@@ -18,6 +18,7 @@
 //! accesses (the supported path in the datasheet) is unaffected.
 
 pub mod clocks;
+pub mod evclock;
 pub mod io_bank0;
 pub mod pads_bank0;
 pub mod peripheral_dispatch;
@@ -151,6 +152,72 @@ pub(crate) struct IdleTrack {
     /// dirty is appended to `dirty_log`, capped at 1 << 20 entries.
     pub debug_dirty: bool,
     pub dirty_log: Vec<(u32, bool)>,
+    /// Fast-path SRAM accesses of compiled code that are not classified
+    /// yet, in order: a word address for a read; a word address with bit 0
+    /// set and then the word's value before the store for a store.
+    /// [`Self::fold`] classifies them; every reader of `words`, `log`,
+    /// `stored` or of the dirt they can cause folds first.
+    pub raw: RawLog,
+    /// Entries of `raw` in use.
+    pub raw_len: u32,
+    /// Entries of `raw` classified since the log was last emptied: the
+    /// position of `raw[0]` in the pass's access sequence.
+    raw_base: u32,
+    /// For each entry of `log`, the position in the pass's access sequence
+    /// of the value it holds.
+    log_pos: Vec<u32>,
+    /// `word_tab` does not index `words`, which a known sequence filled;
+    /// the table is empty.
+    word_tab_stale: bool,
+    /// The same for `log_tab` and `log`.
+    log_tab_stale: bool,
+    /// The access sequence classified in this pass, kept while it is whole
+    /// and clean; see [`Shape`].
+    seq: Vec<u32>,
+    seq_ok: bool,
+    /// `watch` when `seq` was classified.
+    seq_watch: bool,
+    /// Sequences classified before, with their results.
+    shapes: Vec<Shape>,
+    shape_next: usize,
+    /// The shape `raw` matches so far, as its index plus 1, or 0; the
+    /// entries of `raw` and of the shape's sequence matched.
+    m_shape: u32,
+    m_raw: u32,
+    m_ent: u32,
+    /// No shape matches `raw`; holds until the log is emptied.
+    m_failed: bool,
+}
+
+/// An access sequence [`IdleTrack::fold`] has classified from an empty
+/// log, and what came of it. The result depends on nothing but the
+/// sequence and the mode, so a pass that makes the same accesses again
+/// takes it from here. A polling loop makes the same accesses on every
+/// pass.
+struct Shape {
+    watch: bool,
+    /// Word addresses, bit 0 set for a store.
+    seq: Vec<u32>,
+    words: Vec<u32>,
+    /// Logged words: SRAM offset and the position in the sequence's `raw`
+    /// form of the value before the store.
+    log: Vec<(u32, u32)>,
+    stored: bool,
+}
+
+/// Shapes kept per emulator.
+const SHAPES_MAX: usize = 8;
+
+/// Entries in [`IdleTrack::raw`].
+pub(crate) const IDLE_RAW_MAX: usize = 1024;
+
+/// The buffer behind [`IdleTrack::raw`]; compiled code holds its address.
+pub(crate) struct RawLog(pub Box<[u32; IDLE_RAW_MAX]>);
+
+impl Default for RawLog {
+    fn default() -> Self {
+        Self(Box::new([0; IDLE_RAW_MAX]))
+    }
 }
 
 /// `pio` bits of [`IdleTrack`] and [`ParkWatch`]: PIO0 or PIO1 FSTAT or
@@ -178,6 +245,9 @@ impl IdleTrack {
         if self.word_tab.is_empty() {
             self.word_tab = vec![0; WORD_TAB];
         }
+        if self.word_tab_stale {
+            self.index_words();
+        }
         let mut i = (w >> 2) as usize & (WORD_TAB - 1);
         loop {
             let e = self.word_tab[i];
@@ -197,12 +267,36 @@ impl IdleTrack {
         true
     }
 
-    /// Logs SRAM word `off`, whose value is `old()`, unless a store to it
+    /// Fills the empty `word_tab` from `words`.
+    #[cold]
+    fn index_words(&mut self) {
+        self.word_tab_stale = false;
+        for &w in &self.words {
+            let mut i = (w >> 2) as usize & (WORD_TAB - 1);
+            while self.word_tab[i] != 0 {
+                i = (i + 1) & (WORD_TAB - 1);
+            }
+            self.word_tab[i] = w;
+        }
+    }
+
+    /// Logs SRAM word `off`, whose value before the store is `old` and
+    /// stands at `pos` in the pass's access sequence, unless a store to it
     /// is logged already; false when it is new and the log is full.
     #[inline]
-    fn log_word(&mut self, off: u32, old: impl FnOnce() -> u32) -> bool {
+    fn log_word(&mut self, off: u32, old: u32, pos: u32) -> bool {
         if self.log_tab.is_empty() {
             self.log_tab = vec![0; LOG_TAB];
+        }
+        if self.log_tab_stale {
+            self.log_tab_stale = false;
+            for &(o, _) in &self.log {
+                let mut i = (o >> 2) as usize & (LOG_TAB - 1);
+                while self.log_tab[i] != 0 {
+                    i = (i + 1) & (LOG_TAB - 1);
+                }
+                self.log_tab[i] = o + 1;
+            }
         }
         let mut i = (off >> 2) as usize & (LOG_TAB - 1);
         loop {
@@ -219,13 +313,189 @@ impl IdleTrack {
             return false;
         }
         self.log_tab[i] = off + 1;
-        self.log.push((off, old()));
+        self.log.push((off, old));
+        self.log_pos.push(pos);
         true
     }
 
-    /// Empties the store log and its index.
+    /// Appends an SRAM read of word `w` to `raw`.
+    #[inline]
+    fn raw_read(&mut self, w: u32) {
+        if self.raw_len as usize > IDLE_RAW_MAX - 2 {
+            self.fold();
+        }
+        self.raw.0[self.raw_len as usize] = w;
+        self.raw_len += 1;
+    }
+
+    /// Appends an SRAM store to word `w`, which holds `old`, to `raw`.
+    #[inline]
+    fn raw_store(&mut self, w: u32, old: u32) {
+        if self.raw_len as usize > IDLE_RAW_MAX - 2 {
+            self.fold();
+        }
+        let n = self.raw_len as usize;
+        self.raw.0[n] = w | 1;
+        self.raw.0[n + 1] = old;
+        self.raw_len += 2;
+    }
+
+    /// Extends the match of `raw` against a known shape to all of `raw`.
+    /// True when `raw`, with nothing of this pass classified before it, is
+    /// the start or the whole of a shape's sequence: no access in it
+    /// fills `words` or the log.
+    fn matches_shape(&mut self) -> bool {
+        if self.raw_base != 0 || self.m_failed {
+            return false;
+        }
+        let n = self.raw_len;
+        if self.m_shape != 0 && self.extend_match(self.m_shape as usize - 1, n) {
+            return true;
+        }
+        for k in 0..self.shapes.len() {
+            if k as u32 + 1 != self.m_shape {
+                let was = (self.m_raw, self.m_ent);
+                (self.m_raw, self.m_ent) = (0, 0);
+                if self.extend_match(k, n) {
+                    self.m_shape = k as u32 + 1;
+                    return true;
+                }
+                (self.m_raw, self.m_ent) = was;
+            }
+        }
+        self.m_failed = true;
+        false
+    }
+
+    /// Matches `raw` up to entry `n` against shape `k` from where the
+    /// match stands.
+    fn extend_match(&mut self, k: usize, n: u32) -> bool {
+        let sh = &self.shapes[k];
+        if sh.watch != self.watch {
+            return false;
+        }
+        let (mut r, mut e) = (self.m_raw as usize, self.m_ent as usize);
+        while r < n as usize {
+            let Some(&a) = sh.seq.get(e) else { return false };
+            if self.raw.0[r] != a {
+                return false;
+            }
+            r += 1 + (a & 1) as usize;
+            e += 1;
+        }
+        (self.m_raw, self.m_ent) = (r as u32, e as u32);
+        true
+    }
+
+    /// Classifies the accesses in `raw` as [`Bus::idle_classify_read`] and
+    /// [`Bus::idle_classify_write`] did when they classified each SRAM
+    /// access at once: a read notes its word in watch mode, a store notes
+    /// it too and logs the value it overwrote; the first access that
+    /// fills `words` or the log makes the pass dirty and ends it. When the
+    /// whole pass so far is a known shape its result is taken as it is.
+    #[inline(never)]
+    pub(crate) fn fold(&mut self) {
+        let n = self.raw_len as usize;
+        if n == 0 {
+            return;
+        }
+        let base = self.raw_base;
+        if self.dirty || !self.logging {
+            (self.raw_len, self.raw_base, self.seq_ok) = (0, base + n as u32, false);
+            return;
+        }
+        if base == 0
+            && self.words.is_empty()
+            && self.log.is_empty()
+            && self.matches_shape()
+            && self.m_ent as usize == self.shapes[self.m_shape as usize - 1].seq.len()
+        {
+            let Self { shapes, words, log, log_pos, raw, .. } = self;
+            let sh = &shapes[self.m_shape as usize - 1];
+            words.extend_from_slice(&sh.words);
+            for &(off, pos) in &sh.log {
+                log.push((off, raw.0[pos as usize]));
+                log_pos.push(pos);
+            }
+            self.stored |= sh.stored;
+            self.word_tab_stale = !self.words.is_empty();
+            self.log_tab_stale = !self.log.is_empty();
+            // The result is on record already.
+            (self.raw_len, self.raw_base, self.seq_ok) = (0, n as u32, false);
+            return;
+        }
+        (self.raw_len, self.raw_base) = (0, base + n as u32);
+        self.seq_watch = self.watch;
+        let mut i = 0;
+        while i < n {
+            let e = self.raw.0[i];
+            let w = e & !3;
+            if self.seq_ok {
+                self.seq.push(e);
+            }
+            i += 1;
+            if e & 1 == 0 {
+                if !self.note_word(w) {
+                    self.dirty = true;
+                    break;
+                }
+                continue;
+            }
+            let old = self.raw.0[i];
+            i += 1;
+            if self.watch {
+                if !self.note_word(w) {
+                    self.dirty = true;
+                    if self.debug_dirty && self.dirty_log.len() < 1 << 20 {
+                        self.dirty_log.push((w, true));
+                    }
+                    break;
+                }
+                self.stored = true;
+            }
+            if !self.log_word(w & 0x00FF_FFFF, old, base + i as u32 - 1) {
+                self.dirty = true;
+                break;
+            }
+        }
+        if self.dirty {
+            self.seq_ok = false;
+        }
+    }
+
+    /// Makes `dirty` what it would be with every access in `raw`
+    /// classified: when they could fill `words` or the store log, and are
+    /// not the start of a known shape, they are folded.
+    #[inline(always)]
+    pub(crate) fn settle(&mut self) {
+        let n = self.raw_len as usize;
+        if n + self.words.len() > PARK_WORDS_MAX || n / 2 + self.log.len() > IDLE_LOG_MAX {
+            self.settle_slow();
+        }
+    }
+
+    #[inline(never)]
+    fn settle_slow(&mut self) {
+        if !self.dirty && !self.matches_shape() {
+            self.fold();
+        }
+    }
+
+    /// The pass the log was for is over: keeps its access sequence as a
+    /// shape when all of it was classified here, empties the store log
+    /// and its index, and drops the accesses not classified yet.
     pub(crate) fn clear_log(&mut self) {
-        if !self.log_tab.is_empty() {
+        if self.seq_ok && !self.seq.is_empty() {
+            self.keep_shape();
+        }
+        self.seq.clear();
+        self.seq_ok = true;
+        self.raw_len = 0;
+        self.raw_base = 0;
+        (self.m_shape, self.m_raw, self.m_ent, self.m_failed) = (0, 0, 0, false);
+        if self.log_tab_stale {
+            self.log_tab_stale = false;
+        } else if !self.log_tab.is_empty() {
             for &(off, _) in &self.log {
                 let mut i = (off >> 2) as usize & (LOG_TAB - 1);
                 while self.log_tab[i] != off + 1 {
@@ -235,11 +505,36 @@ impl IdleTrack {
             }
         }
         self.log.clear();
+        self.log_pos.clear();
+    }
+
+    /// Records the sequence in `seq` with the words and log it led to.
+    #[cold]
+    fn keep_shape(&mut self) {
+        if self.shapes.iter().any(|sh| sh.watch == self.seq_watch && sh.seq == self.seq) {
+            return;
+        }
+        let sh = Shape {
+            watch: self.seq_watch,
+            seq: self.seq.clone(),
+            words: self.words.clone(),
+            log: self.log.iter().zip(&self.log_pos).map(|(&(off, _), &pos)| (off, pos)).collect(),
+            stored: self.stored,
+        };
+        if self.shapes.len() < SHAPES_MAX {
+            self.shapes.push(sh);
+        } else {
+            self.shapes[self.shape_next] = sh;
+            self.shape_next = (self.shape_next + 1) % SHAPES_MAX;
+        }
     }
 
     /// Whether SRAM word `w` is in `words`.
     #[inline]
     fn has_word(&self, w: u32) -> bool {
+        if self.word_tab_stale {
+            return self.words.contains(&w);
+        }
         if self.word_tab.is_empty() {
             return false;
         }
@@ -258,7 +553,9 @@ impl IdleTrack {
 
     /// Empties `words` and its index.
     pub(crate) fn clear_words(&mut self) {
-        if !self.word_tab.is_empty() {
+        if self.word_tab_stale {
+            self.word_tab_stale = false;
+        } else if !self.word_tab.is_empty() {
             for &w in &self.words {
                 let mut i = (w >> 2) as usize & (WORD_TAB - 1);
                 while self.word_tab[i] != w {
@@ -268,6 +565,25 @@ impl IdleTrack {
             }
         }
         self.words.clear();
+    }
+
+    /// The SRAM words read or stored since the snapshot, `words` and those
+    /// still in `raw`; a word may come more than once.
+    fn each_word(&self, mut f: impl FnMut(u32) -> bool) -> bool {
+        for &w in &self.words {
+            if !f(w) {
+                return false;
+            }
+        }
+        let mut i = 0;
+        while i < self.raw_len as usize {
+            let e = self.raw.0[i];
+            if !f(e & !3) {
+                return false;
+            }
+            i += 1 + (e & 1) as usize;
+        }
+        true
     }
 }
 
@@ -649,6 +965,8 @@ pub struct Bus {
     /// the bitmap into both cores' NVIC pending latches per inner-loop
     /// iteration (HLD V7 §5.2).
     pub(crate) irq_pending: u32,
+    /// Event clock state of the Serial model; see [`evclock`].
+    pub(crate) ev: evclock::EvClock,
     /// PSM FRCE_OFF.PROC1 edge for the emulator to apply to core 1:
     /// `Some(true)` = held in reset, `Some(false)` = released.
     pub(crate) core1_psm_reset: Option<bool>,
@@ -744,6 +1062,12 @@ pub struct Bus {
     /// parked core's words change only through these or through an access
     /// [`Self::park_check`] sees, so while the count stands they hold.
     pub(crate) ext_sram_writes: u64,
+    /// While set, a core store to a register that can move a GPIO pin sets
+    /// [`Self::pin_write`]: a PIO block, the SIO GPIO output and enable
+    /// registers, or IO_BANK0.
+    pub(crate) pin_watch: bool,
+    /// A core wrote a pin register while [`Self::pin_watch`] was set.
+    pub(crate) pin_write: bool,
     /// One byte per 1 KB SRAM page for compiled blocks: bit 0, loads take
     /// the slow path; bit 1, stores do. Watched pages set both. A page
     /// holding code sets bits 1 and 2 on itself and both neighbours, which
@@ -806,6 +1130,7 @@ impl Bus {
             pwm: PwmRegs::new(IRQ_PWM_IRQ_WRAP),
             dma: Dma::new(),
             irq_pending: 0,
+            ev: evclock::EvClock::default(),
             core1_psm_reset: None,
             nvics: [Nvic::new(), Nvic::new()],
             systicks: [SysTick::new(), SysTick::new()],
@@ -829,6 +1154,8 @@ impl Bus {
             code_pages: vec![0; 3 * 65536 / 64],
             watch_pages: [0; 5],
             ext_sram_writes: 0,
+            pin_watch: false,
+            pin_write: false,
             jit_pages: [0; JIT_PAGES],
             jit_timer_cache: std::cell::Cell::new((u64::MAX, 0, 0)),
             pending_invalidation_regions: 0,
@@ -1232,11 +1559,7 @@ impl Bus {
         match addr >> 28 {
             0x0 => {}
             0x1 if matches!(addr >> 24, 0x10..=0x13) => {}
-            0x2 => {
-                if !self.idle.note_word(addr & !3) {
-                    self.idle.dirty = true;
-                }
-            }
+            0x2 => self.idle.raw_read(addr & !3),
             0x4 if matches!(addr & !0x3000, a if a == TIMER_BASE + 0x24 || a == TIMER_BASE + 0x28) => self.idle.timer = true,
             0x5 if matches!(addr & 0xFFF0_0FFF, 0x5020_0004 | 0x5020_000C | 0x5030_0004 | 0x5030_000C) => {
                 self.idle.pio |= PARK_PIO0 << ((addr >> 20) & 1);
@@ -1276,6 +1599,9 @@ impl Bus {
     /// it no longer sees nor marks its head busy.
     #[inline(never)]
     fn snap_check(&mut self, addr: u32, write: bool) {
+        if self.idle.raw_len != 0 {
+            self.idle.fold();
+        }
         let t = &self.idle;
         if t.dirty {
             return;
@@ -1284,6 +1610,20 @@ impl Bus {
             self.idle.dirty = true;
             self.idle.event = true;
         }
+    }
+
+    /// Sets [`Self::pin_write`] for a store to a register that can move a
+    /// GPIO pin: any PIO block register, the SIO GPIO_OUT and GPIO_OE
+    /// registers with their SET, CLR and XOR forms, or IO_BANK0.
+    #[inline(never)]
+    fn note_pin_write(&mut self, addr: u32) {
+        let pin = match addr & 0xFFFF_0000 {
+            0x5020_0000 | 0x5030_0000 => true,
+            0x4001_0000 => addr & 0xFFFF_C000 == IO_BANK0_BASE,
+            0xD000_0000 => matches!(addr & 0xFFFF, 0x010..=0x02F),
+            _ => false,
+        };
+        self.pin_write |= pin;
     }
 
     /// Idle-loop detector: note a core data write before it lands. Plain
@@ -1308,46 +1648,42 @@ impl Bus {
         if !self.idle.on {
             return;
         }
-        if self.idle.watch {
-            if addr >> 28 == 0xD && matches!(addr & 0xFFF, 0x100..=0x17F) {
-                self.idle.pio |= PARK_SPINLOCK;
-                return;
-            }
-            if addr >> 28 == 0x2 && !self.idle.logging {
-                return;
-            }
-            let ok = addr >> 28 == 0x2 && {
-                let first = addr & !3;
-                let last = (addr + size - 1) & !3;
-                let a = self.idle.note_word(first);
-                let b = self.idle.note_word(last);
-                a && b
-            };
-            if !ok {
-                self.idle.dirty = true;
-                if self.idle.debug_dirty && self.idle.dirty_log.len() < 1 << 20 {
-                    self.idle.dirty_log.push((addr, true));
-                }
-                return;
-            }
-            self.idle.stored = true;
-        }
         match addr >> 28 {
             0x2 => {
-                let off = addr & 0x00FF_FFFF;
                 if !self.idle.logging {
                     return;
                 }
                 // A store stays within its aligned word, so the whole word
-                // is logged once, before the first store to it.
-                let w = off & !3;
-                let mem = &self.memory;
-                if (off + size) as usize > SRAM_SIZE || !self.idle.log_word(w, || mem.sram_read32(w)) {
+                // is logged once, with its value before the first store to
+                // it. [`IdleTrack::fold`] does the rest.
+                let first = addr & !3;
+                let off = addr & 0x00FF_FFFF;
+                if (off + size) as usize > SRAM_SIZE {
                     self.idle.dirty = true;
+                    if self.idle.watch && self.idle.debug_dirty && self.idle.dirty_log.len() < 1 << 20 {
+                        self.idle.dirty_log.push((addr, true));
+                    }
+                    return;
+                }
+                let old = self.memory.sram_read32(off & !3);
+                self.idle.raw_store(first, old);
+                let last = (addr + size - 1) & !3;
+                if self.idle.watch && last != first {
+                    self.idle.raw_read(last);
                 }
             }
-            0xD if matches!(addr & 0xFFF, 0x060..=0x078 | 0x100..=0x17F) => {}
-            _ => self.idle.dirty = true,
+            0xD if matches!(addr & 0xFFF, 0x100..=0x17F) => {
+                if self.idle.watch {
+                    self.idle.pio |= PARK_SPINLOCK;
+                }
+            }
+            0xD if !self.idle.watch && matches!(addr & 0xFFF, 0x060..=0x078) => {}
+            _ => {
+                self.idle.dirty = true;
+                if self.idle.watch && self.idle.debug_dirty && self.idle.dirty_log.len() < 1 << 20 {
+                    self.idle.dirty_log.push((addr, true));
+                }
+            }
         }
     }
 
@@ -1383,11 +1719,12 @@ impl Bus {
         held
     }
 
-    /// [`Self::park_fingerprint`] for the pass `core` is tracking now: what
-    /// it has read since its snapshot.
+    /// [`Self::park_fingerprint`] for the pass `core` is tracking now, but
+    /// for the SRAM words: what it has read since its snapshot outside
+    /// SRAM.
     pub(crate) fn idle_fingerprint(&self, core: usize, out: &mut Vec<u32>) {
         out.clear();
-        self.inputs_visit(false, false, core, |x| {
+        self.inputs_visit(false, true, core, |x| {
             out.push(x);
             true
         });
@@ -1397,18 +1734,21 @@ impl Bus {
     /// pass, to `f` in a fixed order, leaving out the SRAM words when
     /// `skip_words`; stops and returns false as soon as `f` does.
     fn inputs_visit(&self, park: bool, skip_words: bool, core: usize, mut f: impl FnMut(u32) -> bool) -> bool {
-        let (words, blocks, gpio) = if park {
-            let p = &self.park[core];
-            (&p.words[..], p.pio, p.gpio)
-        } else {
-            (&self.idle.words[..], self.idle.pio, self.idle.gpio)
-        };
-        let words = if skip_words { &[][..] } else { words };
-        for &w in words {
+        let (blocks, gpio) = if park { (self.park[core].pio, self.park[core].gpio) } else { (self.idle.pio, self.idle.gpio) };
+        let mut word = |w: u32| {
             let off = w & 0x00FF_FFFF;
-            if !f(if (off as usize) + 4 <= SRAM_SIZE { self.memory.sram_read32(off) } else { 0 }) {
-                return false;
-            }
+            f(if (off as usize) + 4 <= SRAM_SIZE { self.memory.sram_read32(off) } else { 0 })
+        };
+        // The tracked pass's words come with repeats while some of its
+        // accesses are not classified yet; two fingerprints are compared
+        // only with the same accesses behind them.
+        let held = match (park, skip_words) {
+            (_, true) => true,
+            (true, _) => self.park[core].words.iter().all(|&w| word(w)),
+            (false, _) => self.idle.each_word(&mut word),
+        };
+        if !held {
+            return false;
         }
         for b in 0..2 {
             if blocks & (PARK_PIO0 << b) != 0 && !(f(self.pio[b].fstat()) && f(self.pio[b].flevel())) {
@@ -1440,7 +1780,8 @@ impl Bus {
 
     /// Idle-loop detector: every word stored since the snapshot holds the
     /// value it had before the first store to it.
-    pub(crate) fn idle_memory_restored(&self) -> bool {
+    pub(crate) fn idle_memory_restored(&mut self) -> bool {
+        self.idle.fold();
         self.idle.log.iter().all(|&(off, old)| self.memory.sram_read32(off) == old)
     }
 
@@ -1989,6 +2330,7 @@ impl Bus {
     // ======================================================================
 
     pub fn read8(&mut self, addr: u32) -> u8 {
+        self.ev_touch(addr, false);
         let region = addr >> 28;
         self.last_access_cycles = Self::read_latency(region);
         let val = match region {
@@ -2044,6 +2386,7 @@ impl Bus {
     }
 
     pub fn read16(&mut self, addr: u32) -> u16 {
+        self.ev_touch(addr, false);
         let region = addr >> 28;
         self.last_access_cycles = Self::read_latency(region);
         let val = match region {
@@ -2102,6 +2445,7 @@ impl Bus {
     }
 
     pub fn read32(&mut self, addr: u32) -> u32 {
+        self.ev_touch(addr, false);
         let region = addr >> 28;
         self.last_access_cycles = Self::read_latency(region);
         let val = match region {
@@ -2142,6 +2486,7 @@ impl Bus {
     }
 
     pub fn write8(&mut self, addr: u32, val: u8) {
+        self.ev_touch(addr, true);
         if self.mmio_trace_enabled {
             self.emit_mmio_trace('W', 1, addr, val as u32);
         }
@@ -2246,6 +2591,7 @@ impl Bus {
     }
 
     pub fn write16(&mut self, addr: u32, val: u16) {
+        self.ev_touch(addr, true);
         if self.mmio_trace_enabled {
             self.emit_mmio_trace('W', 2, addr, val as u32);
         }
@@ -2342,6 +2688,7 @@ impl Bus {
     }
 
     pub fn write32(&mut self, addr: u32, val: u32) {
+        self.ev_touch(addr, true);
         if self.mmio_trace_enabled {
             self.emit_mmio_trace('W', 4, addr, val);
         }
@@ -2855,6 +3202,35 @@ impl Bus {
         self.timer.next_armed_inte_fire_cycle()
     }
 
+    /// Merge SIO and PIO pin outputs into [`Self::gpio_in`]: the body of
+    /// `Emulator::update_gpio`, which documents the order of the merge.
+    pub(crate) fn merge_gpio(&mut self) {
+        let mut out = self.sio.gpio_out & self.sio.gpio_oe;
+        for pio in &self.pio {
+            let pio_mask = pio.pad_oe;
+            out = (out & !pio_mask) | (pio.pad_out & pio_mask);
+        }
+        let io = &self.io_bank0;
+        out = ((out ^ io.out_invert) & !io.out_low) | io.out_high;
+        out &= 0x3FFF_FFFF;
+        if let Some(ref mut psram) = self.psram
+            && let Some(miso) = psram.tick(out)
+        {
+            let pin = psram.pin_miso();
+            let mask = 1u32 << pin;
+            out = (out & !mask) | ((miso as u32) << pin);
+        }
+        let ext_mask = self.external_gpio_in_mask;
+        if ext_mask != 0 {
+            out = (out & !ext_mask) | (self.external_gpio_in_override & ext_mask);
+        }
+        self.gpio_in = out;
+        self.io_bank0.set_inputs(out);
+        if self.io_bank0.irq_active() {
+            self.irq_pending |= 1 << crate::irq::IRQ_IO_IRQ_BANK0;
+        }
+    }
+
     /// Read the current pending-IRQ bitmap, for tests and harness
     /// diagnostics.
     #[inline]
@@ -2910,6 +3286,9 @@ impl CoreBus for Bus {
     #[inline(always)]
     fn write8(&mut self, addr: u32, val: u8) {
         self.idle_write(addr, 1);
+        if self.pin_watch {
+            self.note_pin_write(addr);
+        }
         // The core's own stores are park-checked in `idle_write`.
         let n = self.ext_sram_writes;
         Bus::write8(self, addr, val);
@@ -2918,6 +3297,9 @@ impl CoreBus for Bus {
     #[inline(always)]
     fn write16(&mut self, addr: u32, val: u16) {
         self.idle_write(addr, 2);
+        if self.pin_watch {
+            self.note_pin_write(addr);
+        }
         // The core's own stores are park-checked in `idle_write`.
         let n = self.ext_sram_writes;
         Bus::write16(self, addr, val);
@@ -2926,6 +3308,9 @@ impl CoreBus for Bus {
     #[inline(always)]
     fn write32(&mut self, addr: u32, val: u32) {
         self.idle_write(addr, 4);
+        if self.pin_watch {
+            self.note_pin_write(addr);
+        }
         // The core's own stores are park-checked in `idle_write`.
         let n = self.ext_sram_writes;
         Bus::write32(self, addr, val);

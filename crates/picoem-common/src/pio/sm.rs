@@ -37,6 +37,9 @@ pub struct StateMachine {
     // Execution state
     pub(crate) delay_count: u8,
     pub(crate) stalled: bool,
+    /// Stalls begun since the block last looked: bit 0 on an empty TX FIFO, bit 1 on a full RX
+    /// FIFO. The block turns them into FDEBUG TXSTALL and RXSTALL.
+    pub(crate) stall_seen: u8,
     pub(crate) enabled: bool,
     pub(crate) last_insn: u16,
     pub(crate) pending_exec: Option<u16>,
@@ -134,6 +137,7 @@ impl StateMachine {
             osr_count: 32,
             delay_count: 0,
             stalled: false,
+            stall_seen: 0,
             enabled: false,
             last_insn: 0,
             pending_exec: None,
@@ -188,6 +192,12 @@ impl StateMachine {
     /// to track PC advances per system clock without going through MMIO.
     pub fn pc(&self) -> u8 {
         self.pc
+    }
+
+    /// Read-only view of the X scratch register. Diagnostic, for an
+    /// outside bus model that sizes its transfers from a program's count.
+    pub fn x(&self) -> u32 {
+        self.x
     }
 
     /// Diagnostic: current ISR contents (32-bit). For tests that need
@@ -789,6 +799,7 @@ impl StateMachine {
                 if self.rx_fifo.is_full() {
                     self.stalled = true;
                     self.stall_kind = StallKind::Push;
+                    self.stall_seen |= 2;
                     return;
                 }
                 self.rx_fifo.push(self.isr);
@@ -878,6 +889,7 @@ impl StateMachine {
                     // TX FIFO empty — stall (same as blocking PULL)
                     self.stalled = true;
                     self.stall_kind = StallKind::Pull;
+                    self.stall_seen |= 1;
                     return false;
                 }
             }
@@ -965,6 +977,7 @@ impl StateMachine {
                 // Block and FIFO is full: stall
                 self.stalled = true;
                 self.stall_kind = StallKind::Push;
+                    self.stall_seen |= 2;
                 return;
             }
             // Non-blocking, non-if_full, full FIFO: push drops (FIFO handles)
@@ -987,6 +1000,7 @@ impl StateMachine {
                 // Block and FIFO is empty: stall
                 self.stalled = true;
                 self.stall_kind = StallKind::Pull;
+                    self.stall_seen |= 1;
                 return;
             }
             // Non-blocking, empty FIFO: copy X into OSR (RP2040 datasheet behaviour)

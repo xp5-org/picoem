@@ -1,0 +1,9 @@
+; P1 send side, state machine 0 of PIO0 at a clock divisor of 2: one bit per 25 PIO clocks, 50
+; system clocks. OUT_BASE and SET_BASE GP0. Autopull at 32 bits, shift right, so a word goes out
+; least significant bit first; with the FIFO empty the line holds the last bit.
+.program p1_tx
+.pio_version 1
+    set pindirs, 1
+.wrap_target
+    out pins, 1 [24]
+.wrap

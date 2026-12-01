@@ -252,6 +252,12 @@ impl UartRegs {
         self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.ris == 0
     }
 
+    /// Whether [`Self::tick`] changes nothing and raises no line, whatever
+    /// the cycle count: nothing is being shifted out.
+    pub fn ticks_nothing(&self) -> bool {
+        !self.is_tx_enabled() || self.tx_fifo.is_empty()
+    }
+
     /// DREQ: TX FIFO has room and the UART is enabled. Consumed by the
     /// RP2040 DMA matrix (Phase 4) — firmware-selected `UART0_TX` /
     /// `UART1_TX` TREQ values unblock transfers whenever this is true.

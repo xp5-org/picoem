@@ -205,6 +205,21 @@ impl PwmRegs {
 
     // --- Interrupt plumbing --------------------------------------------
 
+    /// System clocks until the first wrap of an enabled slice whose wrap
+    /// interrupt is enabled: a tick of that many clocks raises the line.
+    /// `None` when no such slice runs. A wrap of any other slice only
+    /// latches its INTR bit.
+    pub fn cycles_to_irq_wrap(&self) -> Option<u32> {
+        let mut best = None;
+        for (i, s) in self.slices.iter().enumerate() {
+            if s.csr & CSR_EN != 0 && self.inte & (1 << i) != 0 {
+                let to_wrap = (s.top as u32 + 1).wrapping_sub(s.ctr as u32).max(1);
+                best = Some(best.map_or(to_wrap, |b: u32| b.min(to_wrap)));
+            }
+        }
+        best
+    }
+
     fn route_irq(&self, irqs: &mut u32) {
         if ((self.intr | self.intf) & self.inte) != 0 {
             *irqs |= 1u32 << self.nvic_irq;

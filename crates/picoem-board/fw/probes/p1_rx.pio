@@ -1,0 +1,13 @@
+; P1 receive side, state machine 0 of PIO0 at a clock divisor of 2. Waits for the idle line
+; high, then for the start bit's falling edge on GP0, then samples one bit per 25 PIO clocks from the middle of the first data
+; bit on, with no resynchronisation: the sample point drifts by the two parts' clock difference.
+; Autopush at 32 bits, shift right.
+.program p1_rx
+.pio_version 1
+    wait 1 pin 0
+    wait 0 pin 0
+    nop [31]
+    nop [4]
+.wrap_target
+    in pins, 1 [24]
+.wrap

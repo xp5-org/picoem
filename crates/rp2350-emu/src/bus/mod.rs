@@ -431,6 +431,20 @@ pub struct Bus {
     pub(crate) xip_sram: Box<[u8; 16384]>,
     /// QMI register backing store (offsets 0x000..0x06C, 28 words).
     pub(crate) qmi_regs: [u32; 28],
+    /// XIP cache tags and QMI transfer timing; see `peripherals::xip_timing`.
+    pub(crate) xip: crate::peripherals::xip_timing::XipTiming,
+    /// Cycle of the instruction now executing, for the XIP and QMI timing.
+    pub(crate) xip_now: u64,
+    /// Set while the decode cache fetches an instruction; the fetch is timed by
+    /// `CoreBus::xip_fetch_wait`, so the read itself charges no XIP time.
+    pub(crate) ifetch: bool,
+    /// When set, a core's access to a PIO block first runs the PIO up to the cycle of the
+    /// instruction making it, so a FIFO write, an enable or a forced instruction acts at its own
+    /// cycle rather than at the start of the quantum; off, the PIO runs the whole quantum after
+    /// both cores. See `Emulator::pio_core_sync`.
+    pub(crate) pio_sync: bool,
+    /// The cycle the PIO blocks have been run to within the quantum.
+    pub(crate) pio_done: u64,
     /// BOOTRAM, 1 KB at 0x400E_0000. The bootrom leaves the XIP setup
     /// routine in its first 256 bytes, which the SDK copies and runs to
     /// re-enter XIP after a direct-mode flash operation.
@@ -505,6 +519,12 @@ pub struct Bus {
     /// discipline plus x86_64's plain-`mov` emission means no ordering
     /// cost on the emulator hot path.
     pub gpio_in: AtomicU32,
+    /// SIO GPIO_OUT and GPIO_OE after each change a core makes, stamped with that core's cycle
+    /// count at the end of the instruction that made it, whatever the quantum. `None` while off;
+    /// see `Emulator::sio_out_log_enable`.
+    pub sio_out_log: Option<Vec<(u64, u32, u32)>>,
+    /// GPIO_OUT and GPIO_OE as last logged in `sio_out_log`.
+    pub sio_out_last: (u32, u32),
     /// Combined GPIO pin state for physical GPIOs 32..47. Low 16 bits
     /// are used by RP2350 GPIO bank 1; upper bits stay reserved so
     /// `GPIO_HI_IN` can keep its QSPI-noise behaviour explicit.
@@ -686,7 +706,10 @@ impl Bus {
             last_fetch_addr: u32::MAX,
             boot_ram: Box::new([0u8; 4096]),
             xip_sram: Box::new([0u8; 16384]),
-            qmi_regs: [0u32; 28],
+            qmi_regs: crate::peripherals::xip_timing::qmi_reset_regs(),
+            xip: crate::peripherals::xip_timing::XipTiming::new(),
+            xip_now: 0,
+            ifetch: false,
             bootram: [0u32; 256],
             qmi_direct: crate::peripherals::qmi_direct::QmiDirect::new(),
             clk_ref_ctrl: 0,
@@ -696,6 +719,8 @@ impl Bus {
             pll_sys_regs: [0x0000_0001, 0x0000_002D, 0, 0x0007_7000],
             pll_usb_regs: [0x0000_0001, 0x0000_002D, 0, 0x0007_7000],
             master_cycle: 0,
+            pio_sync: false,
+            pio_done: 0,
             pll_sys_lock_at_cycle: None,
             pll_usb_lock_at_cycle: None,
             rosc_regs: [0u32; 9],
@@ -705,6 +730,8 @@ impl Bus {
             sio: Sio::new(),
             pio: [PioBlock::new(), PioBlock::new(), PioBlock::new()],
             gpio_in: AtomicU32::new(0),
+            sio_out_log: None,
+            sio_out_last: (0, 0),
             gpio_in_hi: AtomicU32::new(0),
             gpio_external_in: AtomicU32::new(0),
             gpio_external_mask: 0,
@@ -1775,12 +1802,55 @@ impl Bus {
 
     // --- 8-bit access ---
 
+    /// Runs the PIO blocks up to the current instruction's cycle before a core touches one of
+    /// them, when `pio_sync` is set.
+    #[inline]
+    fn pio_sync_to_core(&mut self, addr: u32) {
+        if self.pio_sync && addr.wrapping_sub(0x5020_0000) < 0x30_0000 && self.xip_now > self.pio_done {
+            self.step_pio_to(self.xip_now);
+        }
+    }
+
+    /// Runs every PIO block not held in reset from `pio_done` to cycle `end`, with the GPIO
+    /// inputs as they stand. Pad and flow log entries keep their offset from the quantum start,
+    /// `master_cycle`, however many calls the quantum takes.
+    pub(crate) fn step_pio_to(&mut self, end: u64) {
+        if end <= self.pio_done {
+            return;
+        }
+        let n = (end - self.pio_done) as u32;
+        let base = self.pio_done.saturating_sub(self.master_cycle) as u32;
+        let pins = (self.gpio_in.load(Ordering::Relaxed) as u64) | ((self.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
+        let resets = self.resets_state;
+        for (i, pio) in self.pio.iter_mut().enumerate() {
+            if resets & (1u32 << (RESET_PIO0 + i as u8)) != 0 {
+                continue;
+            }
+            let pad0 = pio.pad_log.as_ref().map_or(0, |l| l.len());
+            let flow0 = pio.stall_log.as_ref().map_or(0, |l| l.len());
+            pio.step_n_with_pins(n, pins);
+            if base > 0 {
+                if let Some(l) = pio.pad_log.as_mut() {
+                    l[pad0..].iter_mut().for_each(|e| e.0 += base);
+                }
+                if let Some(l) = pio.stall_log.as_mut() {
+                    l[flow0..].iter_mut().for_each(|e| e.0 += base);
+                }
+            }
+        }
+        self.pio_done = end;
+    }
+
     pub fn read8(&mut self, addr: u32, core: u8) -> u8 {
         let addr = canon_oracle_addr(addr);
+        self.pio_sync_to_core(addr);
         let region = addr >> 28;
         let (cycles, extra) = Self::read_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        if region == 0x1 && !self.ifetch {
+            self.extra_wait_states += self.xip.access(&self.qmi_regs, addr, 1, false, self.xip_now);
+        }
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -1885,6 +1955,7 @@ impl Bus {
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi_read(offset),
+                        0x400C_8000 => self.xip.read_reg(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -1969,6 +2040,7 @@ impl Bus {
 
     pub fn write8(&mut self, addr: u32, val: u8, core: u8) {
         let addr = canon_oracle_addr(addr);
+        self.pio_sync_to_core(addr);
         // RV32A: any write can invalidate an LR/SC reservation on either
         // core. HLD §4.7.
         self.invalidate_reservation_at(addr);
@@ -1982,6 +2054,9 @@ impl Bus {
         let (cycles, extra) = Self::write_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        if region == 0x1 {
+            self.extra_wait_states += self.xip.access(&self.qmi_regs, addr, 1, true, self.xip_now);
+        }
 
         // Interposed atomics: APB XOR/SET/CLR writes cost +2 cycles
         if region == 0x4 && alias != 0 {
@@ -2543,6 +2618,7 @@ impl Bus {
 
     pub fn read16(&mut self, addr: u32, core: u8) -> u16 {
         let addr = canon_oracle_addr(addr);
+        self.pio_sync_to_core(addr);
         // Phase 0b.1 Commit B: PPB addresses route through
         // `CortexM33::bus_read16`. Bus-level read16 is still reachable
         // from decode.rs (opcode fetch) and non-PPB tests.
@@ -2555,6 +2631,9 @@ impl Bus {
         let (cycles, extra) = Self::read_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        if region == 0x1 && !self.ifetch {
+            self.extra_wait_states += self.xip.access(&self.qmi_regs, addr, 2, false, self.xip_now);
+        }
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -2657,6 +2736,7 @@ impl Bus {
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi_read(offset),
+                        0x400C_8000 => self.xip.read_reg(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -2745,6 +2825,7 @@ impl Bus {
 
     pub fn write16(&mut self, addr: u32, val: u16, core: u8) {
         let addr = canon_oracle_addr(addr);
+        self.pio_sync_to_core(addr);
         // Phase 0b.1 Commit B: PPB addresses route through
         // `CortexM33::bus_write16`.
         debug_assert!(
@@ -2771,6 +2852,9 @@ impl Bus {
         let (cycles, extra) = Self::write_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        if region == 0x1 {
+            self.extra_wait_states += self.xip.access(&self.qmi_regs, addr, 2, true, self.xip_now);
+        }
 
         // Interposed atomics: APB XOR/SET/CLR writes cost +2 cycles
         if region == 0x4 && alias != 0 {
@@ -3233,6 +3317,7 @@ impl Bus {
 
     pub fn read32(&mut self, addr: u32, core: u8) -> u32 {
         let addr = canon_oracle_addr(addr);
+        self.pio_sync_to_core(addr);
         // Phase 0b.1 Commit B: PPB addresses are routed through
         // `CortexM33::bus_read32` before reaching here. Anything at
         // `0xE0..0xEF` that is not boot RAM is a caller bug.
@@ -3245,6 +3330,9 @@ impl Bus {
         let (cycles, extra) = Self::read_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        if region == 0x1 && !self.ifetch {
+            self.extra_wait_states += self.xip.access(&self.qmi_regs, addr, 4, false, self.xip_now);
+        }
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -3298,6 +3386,7 @@ impl Bus {
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi_read(offset),
+                        0x400C_8000 => self.xip.read_reg(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -3377,6 +3466,7 @@ impl Bus {
 
     pub fn write32(&mut self, addr: u32, val: u32, core: u8) {
         let addr = canon_oracle_addr(addr);
+        self.pio_sync_to_core(addr);
         // Phase 0b.1 Commit B: PPB addresses are routed through
         // `CortexM33::bus_write32` before reaching here.
         debug_assert!(
@@ -3392,6 +3482,9 @@ impl Bus {
         let (cycles, extra) = Self::write_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        if region == 0x1 {
+            self.extra_wait_states += self.xip.access(&self.qmi_regs, addr, 4, true, self.xip_now);
+        }
 
         // Interposed atomics: APB XOR/SET/CLR writes cost +2 cycles
         if region == 0x4 && alias != 0 {
@@ -3438,6 +3531,13 @@ impl Bus {
                         0x400E_0000 if offset < 0x400 => self.bootram[(offset >> 2) as usize] = val,
                         0x4002_0000 => self.resets_write(offset, val, alias),
                         0x400D_0000 => self.qmi_write(offset, val),
+                        0x400C_8000 => {
+                            let mut v = self.xip.read_reg(offset);
+                            if offset & 0xFFF == 0 {
+                                crate::peripherals::apply_alias_rmw(&mut v, val, alias);
+                            }
+                            self.xip.write_reg(offset, v);
+                        }
                         0x4001_0000 => self.clocks_write(offset, val, alias),
                         0x4005_0000 => self.pll_sys_write(offset, val, alias),
                         0x4005_8000 => self.pll_usb_write(offset, val, alias),
@@ -3581,6 +3681,9 @@ impl Bus {
             // write16 already do. Firmware that stores through a null
             // object pointer lands here and carries on, as on silicon.
             0x0 if addr < 0x8000 => {}
+            // The XIP cache maintenance window takes writes of every width; `xip.access`
+            // above applied the op to the cache tags.
+            0x1 if (addr >> 26) & 3 == 2 => {}
             // Unmapped regions raise a precise bus fault so flush-style
             // writers (Phase 7 Stage B lazy FP) and other speculative
             // stores see the failure. Mirrors the read32 unmapped path.
@@ -3898,6 +4001,21 @@ impl CoreBus for Bus {
     #[inline(always)]
     fn set_last_fetch_addr(&mut self, addr: u32) {
         self.last_fetch_addr = addr;
+    }
+
+    #[inline(always)]
+    fn set_now(&mut self, cycle: u64) {
+        self.xip_now = cycle;
+    }
+
+    #[inline(always)]
+    fn xip_fetch_wait(&mut self, addr: u32) -> u32 {
+        self.xip.access(&self.qmi_regs, addr, 4, false, self.xip_now)
+    }
+
+    #[inline(always)]
+    fn set_ifetch(&mut self, on: bool) {
+        self.ifetch = on;
     }
 
     #[inline(always)]

@@ -419,6 +419,8 @@ pub struct CortexM33 {
     /// Per core, because the other core's fetches in between are not part of this core's prefetch
     /// stream, and how the two interleave depends on the quantum.
     pub(crate) last_fetch_addr: u32,
+    /// The XIP word this core fetched last; a fetch of the same word costs nothing more.
+    pub(crate) xip_word: u32,
     /// Per-core SIO state — DIV and INTERP register files. Phase 3
     /// Stage 3 (LLD V7 §6): moved off `Sio` because each core sees
     /// its own divider and interpolator state. DIV/INTERP MMIO
@@ -517,6 +519,7 @@ impl CortexM33 {
             peer_reservation: None,
             peer_reservation_hit: false,
             last_fetch_addr: u32::MAX,
+            xip_word: u32::MAX,
             sio_local: PerCoreSio::default(),
             decode_cache,
             counters: CoreCounters::default(),

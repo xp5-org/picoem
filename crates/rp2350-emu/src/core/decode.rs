@@ -333,7 +333,12 @@ impl CortexM33 {
 
         let entry = match entry {
             Some(e) => e,
-            None => self.populate_decode_cache(bus, pc),
+            None => {
+                bus.set_ifetch(true);
+                let e = self.populate_decode_cache(bus, pc);
+                bus.set_ifetch(false);
+                e
+            }
         };
 
         let hw0 = entry.hw0;
@@ -347,6 +352,24 @@ impl CortexM33 {
         // so the next sequential PC is pc+4 (checked via wrapping_add(2)
         // on the stored value pc+2).
         self.last_fetch_addr = if is_wide { pc.wrapping_add(2) } else { pc };
+
+        // Fetches from the XIP windows pay the XIP cache and QMI: once per 32-bit word, the
+        // M33's fetch width, so a second instruction in the same word costs nothing more.
+        bus.set_now(self.cycles);
+        let xip_wait = if pc >> 28 == 0x1 {
+            let last_hw = if is_wide { pc.wrapping_add(2) } else { pc };
+            let mut w = 0;
+            for word in [pc & !3, last_hw & !3] {
+                if word != self.xip_word {
+                    self.xip_word = word;
+                    w += bus.xip_fetch_wait(word);
+                }
+            }
+            w
+        } else {
+            self.xip_word = u32::MAX;
+            0
+        };
 
         // IT block state — identical to pre-cache behaviour.
         let in_it = self.it_state & 0xF != 0;
@@ -422,7 +445,7 @@ impl CortexM33 {
             } else {
                 entry.fetch_wait as u32
             };
-            cycles + bank_penalty
+            cycles + bank_penalty + xip_wait
         } else {
             // Slow path — preserves existing semantics verbatim.
             bus.reset_extra_wait_states();
@@ -430,6 +453,7 @@ impl CortexM33 {
             if !is_sequential {
                 bus.add_extra_wait_states(entry.fetch_wait as u32);
             }
+            bus.add_extra_wait_states(xip_wait);
 
             if is_wide {
                 self.regs.set_pc(pc.wrapping_add(4));

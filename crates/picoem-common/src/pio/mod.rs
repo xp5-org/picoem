@@ -13,6 +13,13 @@ pub struct PioBlock {
     pub(crate) instr_mem: [u16; 32],
     pub(crate) irq_flags: u8,
     input_sync_bypass: u32,
+    /// When true, [`Self::step_n_with_pins`] models the two-flop input synchroniser: a pin not
+    /// set in INPUT_SYNC_BYPASS reaches the state machines two system clocks after it changes.
+    /// Off by default.
+    pub input_sync_model: bool,
+    /// The GPIO sample of the last system clock stepped, and of the one before it.
+    sync_h1: u64,
+    sync_h2: u64,
     fdebug: u32,
     gpio_base: u8,
     /// Shared pad value latch — OUT/SET/MOV PINS from any SM writes here.
@@ -80,11 +87,40 @@ pub struct PioBlock {
     /// cycle after which the merged pad state differs from the one before it. The caller owns it:
     /// set it to `Some(Vec::new())` before the call and take it after.
     pub pad_log: Option<Vec<(u32, u32, u32)>>,
+    /// When `Some((sm, words))`, every word that state machine's TX FIFO takes from a TXF write is
+    /// appended to `words`; a write to a full FIFO is lost, as on the chip. The caller owns and drains it; an
+    /// I2S output fed by the CPU yields its sample stream this way without decoding pins.
+    pub txf_tap: Option<(u8, Vec<u32>)>,
+    /// When `Some`, [`Self::step_n_with_pins`] appends `(cycles done, sm, state)` for every state
+    /// machine whose [`Self::sm_flow_state`] differs after a cycle from the one logged last. The
+    /// caller owns it the way it owns `pad_log`.
+    pub stall_log: Option<Vec<(u32, u8, u16)>>,
+    /// The last state logged per state machine, so a log starts with one entry per machine.
+    stall_last: [u16; 4],
 }
+
+/// [`PioBlock::sm_flow_state`] of a disabled state machine.
+pub const SM_FLOW_OFF: u16 = 0xFFFF;
+/// [`PioBlock::sm_flow_state`] of a state machine that is executing or counting a delay.
+pub const SM_FLOW_RUN: u16 = 0xFFFE;
 
 impl Default for PioBlock {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// An instruction that may read or write the IRQ flags: IRQ, WAIT IRQ, and
+/// OUT or MOV to EXEC, whose executed instruction may be either.
+#[inline]
+fn touches_irq_flags(insn: u16) -> bool {
+    let dest = (insn >> 5) & 7;
+    match insn >> 13 {
+        0b110 => true,
+        0b001 => dest & 3 == 2,
+        0b011 => dest == 7,
+        0b101 => dest == 4,
+        _ => false,
     }
 }
 
@@ -104,6 +140,9 @@ impl PioBlock {
             instr_mem: [0; 32],
             irq_flags: 0,
             input_sync_bypass: 0,
+            input_sync_model: false,
+            sync_h1: 0,
+            sync_h2: 0,
             fdebug: 0,
             gpio_base: 0,
             shared_pin_values: u32::MAX,
@@ -122,6 +161,9 @@ impl PioBlock {
             pad_out_mosi_writes_of_1: 0,
             prev_pad_out_diag: 0,
             pad_log: None,
+            txf_tap: None,
+            stall_log: None,
+            stall_last: [u16::MAX - 2; 4],
         }
     }
 
@@ -133,6 +175,8 @@ impl PioBlock {
         self.instr_mem = [0; 32];
         self.irq_flags = 0;
         self.input_sync_bypass = 0;
+        self.sync_h1 = 0;
+        self.sync_h2 = 0;
         self.fdebug = 0;
         self.gpio_base = 0;
         self.shared_pin_values = u32::MAX;
@@ -151,6 +195,33 @@ impl PioBlock {
         self.prev_pad_out_diag = 0;
         // SM reset above sets pinctrl back to default (SIDESET_COUNT=0).
         self.any_sideset_programmed = false;
+        self.stall_last = [u16::MAX - 2; 4];
+    }
+
+    /// What state machine `i` is doing, for a flow recorder: [`SM_FLOW_OFF`], [`SM_FLOW_RUN`], or
+    /// the program counter of the instruction it is stalled on.
+    pub fn sm_flow_state(&self, i: usize) -> u16 {
+        let sm = &self.sm[i];
+        if !sm.enabled {
+            SM_FLOW_OFF
+        } else if sm.stalled && sm.delay_count == 0 {
+            sm.pc as u16
+        } else {
+            SM_FLOW_RUN
+        }
+    }
+
+    /// Appends to `stall_log` every state machine whose flow state changed, at `done` cycles.
+    fn log_flow_states(&mut self, done: u32) {
+        for i in 0..4 {
+            let st = self.sm_flow_state(i);
+            if st != self.stall_last[i] {
+                self.stall_last[i] = st;
+                if let Some(log) = self.stall_log.as_mut() {
+                    log.push((done, i as u8, st));
+                }
+            }
+        }
     }
 
     /// True iff at least one SM in the block is enabled. Chip-side
@@ -384,8 +455,42 @@ impl PioBlock {
             }
         }
         self.merge_pin_outputs();
+        self.note_stalls();
         #[cfg(feature = "pio-pad-diag")]
         self.bump_pad_out_diag();
+    }
+
+    /// Pops state machine `i`'s RX FIFO for a bus read; an empty FIFO reads 0 and sets RXUNDER.
+    fn rx_read(&mut self, i: usize) -> u32 {
+        match self.sm[i].rx_fifo.pop() {
+            Some(v) => v,
+            None => {
+                self.fdebug |= 1 << (8 + i);
+                0
+            }
+        }
+    }
+
+    /// Sets FDEBUG TXSTALL and RXSTALL for every state machine that stalled on its FIFO since the
+    /// last call or is stalled on it now.
+    fn note_stalls(&mut self) {
+        for i in 0..4 {
+            let sm = &mut self.sm[i];
+            let mut seen = std::mem::take(&mut sm.stall_seen);
+            if sm.enabled && sm.stalled {
+                match sm.stall_kind {
+                    StallKind::Pull => seen |= 1,
+                    StallKind::Push => seen |= 2,
+                    _ => {}
+                }
+            }
+            if seen & 1 != 0 {
+                self.fdebug |= 1 << (24 + i);
+            }
+            if seen & 2 != 0 {
+                self.fdebug |= 1 << i;
+            }
+        }
     }
 
     /// Advance PIO block by `n` system clocks. Quantum-end variant of
@@ -397,8 +502,63 @@ impl PioBlock {
         self.step_n_with_pins(n, gpio_in as u64);
     }
 
-    /// Advance PIO block by `n` system clocks with a physical GPIO sample.
+    /// Advance PIO block by `n` system clocks with a physical GPIO sample. With
+    /// [`Self::input_sync_model`] on, the first two clocks see the samples of the two clocks
+    /// before the call on every pin not in INPUT_SYNC_BYPASS, so an input change reaches the
+    /// state machines two clocks late whatever the call lengths.
     pub fn step_n_with_pins(&mut self, n: u32, gpio_pins: u64) {
+        self.step_n_synced(n, gpio_pins);
+        if self.sm_enabled_mask != 0 {
+            self.note_stalls();
+        }
+    }
+
+    fn step_n_synced(&mut self, n: u32, gpio_pins: u64) {
+        if !self.input_sync_model || n == 0 {
+            self.step_n_raw(n, gpio_pins);
+            return;
+        }
+        let byp = (self.input_sync_bypass as u64) << self.gpio_base;
+        let s1 = (self.sync_h2 & !byp) | (gpio_pins & byp);
+        let s2 = (self.sync_h1 & !byp) | (gpio_pins & byp);
+        if s1 == gpio_pins && s2 == gpio_pins {
+            self.step_n_raw(n, gpio_pins);
+        } else {
+            let parts = [(1, s1), (1, s2), (n.saturating_sub(2), gpio_pins)];
+            let mut base = 0u32;
+            let mut log = self.pad_log.take();
+            let mut slog = self.stall_log.take();
+            for (len, pins) in parts {
+                if len == 0 || base >= n {
+                    continue;
+                }
+                if log.is_some() {
+                    self.pad_log = Some(Vec::new());
+                }
+                if slog.is_some() {
+                    self.stall_log = Some(Vec::new());
+                }
+                self.step_n_raw(len, pins);
+                if let (Some(l), Some(part)) = (log.as_mut(), self.pad_log.take()) {
+                    l.extend(part.into_iter().map(|(off, o, e)| (off + base, o, e)));
+                }
+                if let (Some(l), Some(part)) = (slog.as_mut(), self.stall_log.take()) {
+                    l.extend(part.into_iter().map(|(off, i, st)| (off + base, i, st)));
+                }
+                base += len;
+            }
+            self.pad_log = log;
+            self.stall_log = slog;
+        }
+        if n >= 2 {
+            self.sync_h2 = gpio_pins;
+        } else {
+            self.sync_h2 = self.sync_h1;
+        }
+        self.sync_h1 = gpio_pins;
+    }
+
+    fn step_n_raw(&mut self, n: u32, gpio_pins: u64) {
         if self.sm_enabled_mask == 0 {
             return;
         }
@@ -419,13 +579,21 @@ impl PioBlock {
         // first non-quiescent SM clocks on then runs through the per-cycle
         // path, in SM order as always. A free-running output SM such as I2S
         // then costs O(its PIO clocks) instead of O(system clocks).
+        //
+        // When exactly one SM is not quiescent, it runs alone through
+        // `step_lone` and the quiescent ones take its clocks as stall
+        // cycles afterwards, so a bus-facing block whose SMs take turns
+        // costs O(the active SM's PIO clocks), not O(SMs times clocks).
         #[cfg(not(feature = "pio-pad-diag"))]
-        if self.sm_enabled_mask.count_ones() == 1 && self.pad_log.is_none() {
+        if self.sm_enabled_mask.count_ones() == 1 && self.pad_log.is_none() && self.stall_log.is_none() {
             self.step_solo(n, gpio_pins);
             return;
         }
         let mut left = n;
         let mut last_pads = (self.pad_out, self.pad_oe);
+        if self.stall_log.is_some() {
+            self.log_flow_states(0);
+        }
         while left > 0 {
             #[cfg(not(feature = "pio-pad-diag"))]
             if left > 1 {
@@ -436,6 +604,16 @@ impl PioBlock {
                     }
                     self.merge_pin_outputs();
                     return;
+                }
+                if self.pad_log.is_none()
+                    && self.stall_log.is_none()
+                    && let Some(i) = self.lone_active(gpio_pins)
+                {
+                    let ran = self.step_lone(i, left, gpio_pins);
+                    if ran > 0 {
+                        left -= ran;
+                        continue;
+                    }
                 }
                 let next = self.cycles_to_next_active_tick(gpio_pins);
                 if next > left {
@@ -458,6 +636,9 @@ impl PioBlock {
                 if let Some(log) = self.pad_log.as_mut() {
                     log.push((done, last_pads.0, last_pads.1));
                 }
+            }
+            if self.stall_log.is_some() {
+                self.log_flow_states(n - left);
             }
         }
     }
@@ -491,6 +672,81 @@ impl PioBlock {
             sm.execute_cycle(&self.instr_mem, &mut self.irq_flags, gpio_in, &mut self.shared_pin_values, &mut self.shared_pin_dirs);
         }
         self.merge_pin_outputs();
+    }
+
+    /// The one enabled SM that is not quiescent, when every other enabled
+    /// SM is quiescent with its divider accumulator in range.
+    #[cfg(not(feature = "pio-pad-diag"))]
+    fn lone_active(&self, gpio_pins: u64) -> Option<usize> {
+        let gpio_in = self.local_gpio_window(gpio_pins);
+        let flags = self.irq_flags;
+        let mut lone = None;
+        let mut mask = self.sm_enabled_mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let sm = &self.sm[i];
+            if sm.clkdiv_acc < sm.clkdiv_threshold() && sm.quiescent(flags, gpio_in) {
+                continue;
+            }
+            if lone.is_some() {
+                return None;
+            }
+            lone = Some(i);
+        }
+        lone
+    }
+
+    /// Runs SM `i` alone for up to `n` system clocks while every other
+    /// enabled SM is quiescent, then advances the others as stalled for
+    /// the clocks run. Returns the clocks run.
+    ///
+    /// A quiescent SM waits on its own FIFOs, the fixed GPIO sample or the
+    /// IRQ flags, and only an SM can change the flags. So the others stay
+    /// quiescent while SM `i` runs no instruction that reads or writes a
+    /// flag: an IRQ, a WAIT IRQ, a forced instruction, or an OUT or MOV to
+    /// EXEC, which may run either. The run stops before such an
+    /// instruction, and when SM `i` turns quiescent, so the caller can
+    /// advance the whole block at once. In the clocks run no other SM
+    /// executes, so the order of SMs within a clock makes no difference.
+    #[cfg(not(feature = "pio-pad-diag"))]
+    fn step_lone(&mut self, i: usize, n: u32, gpio_pins: u64) -> u32 {
+        let gpio_in = self.local_gpio_window(gpio_pins);
+        let mut left = n;
+        {
+            let sm = &mut self.sm[i];
+            let t = sm.clkdiv_threshold();
+            while left > 0 {
+                if sm.clkdiv_acc < t && sm.quiescent(self.irq_flags, gpio_in) {
+                    break;
+                }
+                // System clocks until the divider yields a PIO clock,
+                // counting the clock it happens on.
+                let k = if sm.clkdiv_acc >= t { 1 } else { (t - sm.clkdiv_acc).div_ceil(256) };
+                if k > left {
+                    sm.clkdiv_acc += 256 * left;
+                    left = 0;
+                    break;
+                }
+                if sm.delay_count == 0 && (sm.pending_exec.is_some() || touches_irq_flags(self.instr_mem[sm.pc as usize & 31])) {
+                    break;
+                }
+                sm.clkdiv_acc = sm.clkdiv_acc + 256 * k - t;
+                left -= k;
+                sm.execute_cycle(&self.instr_mem, &mut self.irq_flags, gpio_in, &mut self.shared_pin_values, &mut self.shared_pin_dirs);
+            }
+        }
+        let ran = n - left;
+        if ran > 0 {
+            for (j, sm) in self.sm.iter_mut().enumerate() {
+                if j != i {
+                    let ok = sm.bulk_stall(ran);
+                    debug_assert!(ok);
+                }
+            }
+            self.merge_pin_outputs();
+        }
+        ran
     }
 
     /// System clocks until the first non-quiescent enabled SM gets a PIO
@@ -721,10 +977,10 @@ impl PioBlock {
             // TXF0-3: write-only, reads return 0
             0x010..=0x01C => 0,
             // RXF0-3: pop from SM's RX FIFO
-            0x020 => self.sm[0].rx_fifo.pop().unwrap_or(0),
-            0x024 => self.sm[1].rx_fifo.pop().unwrap_or(0),
-            0x028 => self.sm[2].rx_fifo.pop().unwrap_or(0),
-            0x02C => self.sm[3].rx_fifo.pop().unwrap_or(0),
+            0x020 => self.rx_read(0),
+            0x024 => self.rx_read(1),
+            0x028 => self.rx_read(2),
+            0x02C => self.rx_read(3),
             // IRQ
             0x030 => self.irq_flags as u32,
             // IRQ_FORCE: write-only
@@ -767,6 +1023,12 @@ impl PioBlock {
     /// 32-bit register write. `offset` is masked to 12 bits by Bus.
     /// `alias`: 0=normal, 1=XOR, 2=SET (OR), 3=CLR (AND NOT).
     pub fn write32(&mut self, offset: u32, val: u32, alias: u32) {
+        if let Some((sm, words)) = self.txf_tap.as_mut() {
+            let sm = *sm as usize;
+            if offset == 0x010 + 4 * sm as u32 && !self.sm[sm].tx_fifo.is_full() {
+                words.push(val);
+            }
+        }
         match offset {
             0x000 => self.write_ctrl(val, alias),
             // FSTAT: read-only
@@ -800,6 +1062,9 @@ impl PioBlock {
             // the hot path of release.
             0x010 => {
                 let ok = self.sm[0].tx_fifo.push(val);
+                if !ok {
+                    self.fdebug |= 1 << 16;
+                }
                 tracing::debug!(
                     target: "picoem_common::pio",
                     sm = 0u8,
@@ -811,6 +1076,9 @@ impl PioBlock {
             }
             0x014 => {
                 let ok = self.sm[1].tx_fifo.push(val);
+                if !ok {
+                    self.fdebug |= 1 << 17;
+                }
                 tracing::debug!(
                     target: "picoem_common::pio",
                     sm = 1u8,
@@ -822,6 +1090,9 @@ impl PioBlock {
             }
             0x018 => {
                 let ok = self.sm[2].tx_fifo.push(val);
+                if !ok {
+                    self.fdebug |= 1 << 18;
+                }
                 tracing::debug!(
                     target: "picoem_common::pio",
                     sm = 2u8,
@@ -833,6 +1104,9 @@ impl PioBlock {
             }
             0x01C => {
                 let ok = self.sm[3].tx_fifo.push(val);
+                if !ok {
+                    self.fdebug |= 1 << 19;
+                }
                 tracing::debug!(
                     target: "picoem_common::pio",
                     sm = 3u8,
@@ -1163,6 +1437,28 @@ impl PioBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PULL on an empty TX FIFO logs a stall at its PC; a word ends it and the machine runs.
+    #[test]
+    fn stall_log_names_the_stalled_pc() {
+        let mut pio = PioBlock::new();
+        pio.instr_mem[0] = 0x80A0; // pull block
+        pio.instr_mem[1] = 0xA042; // nop
+        pio.set_sm_enabled(0, true);
+        pio.stall_log = Some(Vec::new());
+        pio.step_n_with_pins(10, 0);
+        let log = pio.stall_log.take().unwrap();
+        assert!(log.contains(&(0, 0, SM_FLOW_RUN)), "{log:?}");
+        assert!(log.contains(&(1, 0, 0)), "{log:?}");
+        assert!(log.contains(&(0, 1, SM_FLOW_OFF)), "{log:?}");
+        assert_eq!(log.iter().filter(|e| e.1 == 0).count(), 2, "{log:?}");
+        assert!(pio.sm[0].tx_fifo.push(5));
+        pio.stall_log = Some(Vec::new());
+        pio.step_n_with_pins(40, 0);
+        let log = pio.stall_log.take().unwrap();
+        assert_eq!(log.first(), Some(&(1, 0, SM_FLOW_RUN)), "{log:?}");
+        assert_eq!(log.last().map(|e| (e.1, e.2)), Some((0, 0)), "{log:?}");
+    }
 
     #[test]
     fn test_decode_illegal_sideset_count_no_panic() {
@@ -3182,6 +3478,107 @@ mod tests {
         assert_eq!(pio.sm[0].pc_visits[1], 5);
     }
 
+    /// `step_n` leaves what the same number of `step` calls leaves, on
+    /// random programs spread over three SMs that wait on pins, FIFOs and
+    /// IRQ flags, set and clear flags, and run with delays, side-sets and
+    /// fractional dividers. Covers the run of one active SM while the
+    /// others stay quiescent.
+    #[test]
+    fn step_n_matches_stepping_with_several_sms() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u32 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 16) as u32
+            }
+            fn below(&mut self, n: u32) -> u32 {
+                self.next() % n
+            }
+        }
+        fn state(pio: &PioBlock) -> Vec<u64> {
+            let mut v = vec![pio.pad_out as u64, pio.pad_oe as u64, pio.irq_flags as u64, pio.fstat() as u64, pio.flevel() as u64];
+            for sm in &pio.sm {
+                v.extend([sm.pc as u64, sm.x as u64, sm.y as u64, sm.isr as u64, sm.osr as u64, sm.isr_count as u64, sm.osr_count as u64]);
+                v.extend([sm.delay_count as u64, sm.stalled as u64, sm.last_insn as u64, sm.clkdiv_acc as u64, sm.stall_cycles]);
+                v.extend([sm.sideset_pins as u64, sm.sideset_dirs as u64]);
+                v.extend(sm.pc_visits);
+            }
+            v
+        }
+        let mut rng = Rng(0x0DD5_EED5_0000_0001);
+        let mut lone_runs = 0u64;
+        let build = |rng: &mut Rng, case: u32| {
+            let mut a = PioBlock::new();
+            for s in 0..3usize {
+                let base = s as u32 * 8;
+                let len = 2 + rng.below(6);
+                for k in 0..len {
+                    let delay = if rng.below(3) == 0 { rng.below(4) << 8 } else { 0 };
+                    let side = if rng.below(2) == 0 { (0x10 | rng.below(2)) << 8 } else { 0 };
+                    let insn = match rng.below(if case % 5 == 0 { 9 } else { 12 }) {
+                        0 => 0x2000 | (rng.below(2) << 7) | rng.below(8),           // wait gpio
+                        1 => 0x2000 | (rng.below(2) << 7) | rng.below(8),
+                        2 => 0x4000 | (rng.below(2) << 5) | (1 + rng.below(8)),     // in pins/x, n
+                        3 => 0x6000 | (rng.below(3) << 5) | (1 + rng.below(8)),     // out pins/x/y, n
+                        4 => 0x0000 | (rng.below(7) << 5) | (base + rng.below(len)), // jmp
+                        5 => 0xE000 | (rng.below(3) << 5) | rng.below(32),          // set pins/x/y
+                        6 => 0x8020 | (rng.below(2) << 7),                          // push/pull block
+                        7 => 0xA022,                                                // mov x, y
+                        8 => 0x2000 | (rng.below(2) << 7) | rng.below(8),
+                        9 => 0xC000 | (rng.below(3) << 5) | rng.below(4),           // irq set/wait/clear
+                        10 => 0x2040 | (rng.below(2) << 7) | rng.below(4),          // wait irq
+                        _ => 0xC000 | rng.below(4),
+                    } as u16;
+                    a.instr_mem[(base + k) as usize] = insn | (delay | side) as u16;
+                }
+                let sm = &mut a.sm[s];
+                sm.pc = base as u8;
+                sm.execctrl = ((base + len - 1) << 12) | (base << 7) | (1 << 30) | (rng.below(8) << 24);
+                sm.pinctrl = (2 << 29) | (rng.below(4) << 26) | (rng.below(9) << 20) | (rng.below(4) << 15) | ((8 + rng.below(16)) << 10) | (rng.below(24) << 5) | rng.below(24);
+                sm.shiftctrl = (rng.below(2) << 17) | (rng.below(2) << 16) | (rng.below(32) << 25) | (rng.below(32) << 20);
+                sm.clkdiv_int = rng.below(4) as u16;
+                sm.clkdiv_frac = if rng.below(2) == 0 { 0 } else { rng.below(256) as u8 };
+                for _ in 0..rng.below(4) {
+                    sm.tx_fifo.push(rng.next());
+                }
+            }
+            a.recompute_any_sideset();
+            for s in 0..3 {
+                a.set_sm_enabled(s, true);
+            }
+            a
+        };
+        for case in 0..1500 {
+            let seed = rng.0;
+            let mut a = build(&mut Rng(seed), case);
+            let mut b = build(&mut rng, case);
+            for _ in 0..8 {
+                let n = 1 + rng.below(400);
+                let gpio = rng.next();
+                for _ in 0..n {
+                    a.step(gpio);
+                }
+                let before = b.sm.iter().map(|s| s.stall_cycles).sum::<u64>();
+                b.step_n(n, gpio);
+                assert_eq!(state(&a), state(&b), "case {case}, {n} clocks");
+                lone_runs += (b.sm.iter().map(|s| s.stall_cycles).sum::<u64>() != before) as u64;
+                // The bus side moves FIFOs between calls.
+                let s = rng.below(3) as usize;
+                let w = rng.next();
+                for pio in [&mut a, &mut b] {
+                    if rng.0 & 1 == 0 {
+                        pio.sm[s].tx_fifo.push(w);
+                    } else {
+                        pio.sm[s].rx_fifo.pop();
+                    }
+                }
+            }
+        }
+        assert!(lone_runs > 2000, "{lone_runs} calls stalled some SM");
+    }
+
     /// TXF write to SM1/SM2 paths (lines 645/656) — the existing
     /// `test_fifo_push_pop` only exercises SM0's 0x010.
     #[test]
@@ -3682,6 +4079,61 @@ mod tests {
     /// `step_n_with_pins` with an enabled SM exercises the loop body
     /// inside the inner `step_with_pins` call (the false arm of the
     /// short-circuit guard at line 386).
+    #[test]
+    fn input_sync_delays_wait_by_two_clocks() {
+        // WAIT 1 GPIO 3; SET X, 1; JMP 2.
+        let prog = [0x2083u16, 0xE021, 0x0002];
+        let run = |sync: bool, bypass: u32, chunks: &[u32]| {
+            let mut pio = PioBlock::new();
+            pio.instr_mem[..3].copy_from_slice(&prog);
+            pio.input_sync_model = sync;
+            pio.input_sync_bypass = bypass;
+            pio.set_sm_enabled(0, true);
+            pio.sm[0].clkdiv_int = 1;
+            pio.sm[0].clkdiv_frac = 0;
+            pio.step_n_with_pins(3, 0);
+            let mut done = 0;
+            for &n in chunks {
+                for _ in 0..n {
+                    pio.step_n_with_pins(1, 1 << 3);
+                    done += 1;
+                    if pio.sm[0].x == 1 {
+                        return done;
+                    }
+                }
+            }
+            0
+        };
+        let plain = run(false, 0, &[10]);
+        assert_eq!(run(true, 0, &[10]), plain + 2, "a synchronised input arrives two clocks late");
+        assert_eq!(run(true, 1 << 3, &[10]), plain, "a bypassed input arrives at once");
+        let whole = |sync: bool| {
+            let mut pio = PioBlock::new();
+            pio.instr_mem[..3].copy_from_slice(&prog);
+            pio.input_sync_model = sync;
+            pio.set_sm_enabled(0, true);
+            pio.sm[0].clkdiv_int = 1;
+            pio.sm[0].clkdiv_frac = 0;
+            pio.step_n_with_pins(3, 0);
+            (1..=10).find(|_| {
+                pio.step_n_with_pins(1, 1 << 3);
+                pio.sm[0].x == 1
+            })
+        };
+        assert_eq!(whole(true), Some(plain + 2));
+        let mut pio = PioBlock::new();
+        pio.instr_mem[..3].copy_from_slice(&prog);
+        pio.input_sync_model = true;
+        pio.set_sm_enabled(0, true);
+        pio.sm[0].clkdiv_int = 1;
+        pio.sm[0].clkdiv_frac = 0;
+        pio.step_n_with_pins(3, 0);
+        pio.step_n_with_pins(plain + 1, 1 << 3);
+        assert_eq!(pio.sm[0].x, 0, "one long call is not early either");
+        pio.step_n_with_pins(1, 1 << 3);
+        assert_eq!(pio.sm[0].x, 1);
+    }
+
     #[test]
     fn step_n_with_pins_runs_when_sm_enabled() {
         let mut pio = PioBlock::new();

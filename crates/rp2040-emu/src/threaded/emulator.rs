@@ -120,9 +120,12 @@ impl ThreadedEmulator {
             #[cfg(feature = "testing")]
                 pending_panic_inject: _,
             bus_is_placeholder: _,
-            // The idle-loop skip and the block engine belong to the Serial model.
+            // The idle-loop skip, the block engine and the event clock belong
+            // to the Serial model.
             idle: _,
             blocks: _,
+            event_clock: _,
+            ..
         } = emu;
 
         let [core0, core1] = cores;

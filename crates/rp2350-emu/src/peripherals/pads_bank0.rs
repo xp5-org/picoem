@@ -34,6 +34,8 @@ const PAD_MASK: u32 = 0x1FF;
 pub struct PadsBank0Regs {
     voltage_select: u32,
     pads: [u32; PAD_COUNT],
+    /// Pad writes so far, so an observer rescans only after one.
+    writes: u64,
 }
 
 impl PadsBank0Regs {
@@ -41,11 +43,25 @@ impl PadsBank0Regs {
         Self {
             voltage_select: 0,
             pads: [0; PAD_COUNT],
+            writes: 0,
         }
     }
 
+    /// The pad register of GPIO `gpio`; 0 past the last pad.
+    pub fn pad(&self, gpio: usize) -> u32 {
+        self.pads.get(gpio).copied().unwrap_or(0)
+    }
+
+    /// Pad writes so far.
+    pub fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    /// Back to reset values; a reset counts as a pad write.
     pub fn reset(&mut self) {
+        let w = self.writes + 1;
         *self = Self::new();
+        self.writes = w;
     }
 
     /// Decode an offset to a pad index, or `None` for VSEL / OOB.
@@ -77,6 +93,7 @@ impl PadsBank0Regs {
             let mut stored = self.pads[idx];
             apply_alias_rmw(&mut stored, value, alias);
             self.pads[idx] = stored & PAD_MASK;
+            self.writes += 1;
         }
     }
 }

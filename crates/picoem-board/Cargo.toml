@@ -1,0 +1,19 @@
+[package]
+name = "picoem-board"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Several picoem chips on one board: nets with delays, conservative lockstep in board time, VCD of the nets."
+publish = false
+
+[dependencies]
+rp2350-emu = { path = "../rp2350-emu" }
+picoem-common = { path = "../picoem-common" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "picoem-board"
+path = "src/main.rs"
