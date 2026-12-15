@@ -215,6 +215,31 @@ impl TicksRegs {
         }
     }
 
+    /// Advance every enabled domain by the clk_ref cycles in `sys_clks`
+    /// system cycles. TICKS divides clk_ref, the 12 MHz XOSC, not
+    /// clk_sys; the fraction of a ref cycle carries to the next call.
+    /// Both execution models call this.
+    pub fn advance_sys(&mut self, sys_clks: u32, sys_hz: u32, ref_hz: u32) {
+        let sys_hz = sys_hz.max(1) as u64;
+        let mut acc = self.ref_frac + (sys_clks as u64) * ref_hz as u64;
+        // Subtract rather than divide for the usual small quantum: ref is 12 MHz
+        // against 150 MHz sys, about 5 ref cycles per 64 sys. Same result.
+        let ref_cycles = if acc < 8 * sys_hz {
+            let mut n = 0u32;
+            while acc >= sys_hz {
+                acc -= sys_hz;
+                n += 1;
+            }
+            n
+        } else {
+            let n = (acc / sys_hz) as u32;
+            acc %= sys_hz;
+            n
+        };
+        self.ref_frac = acc;
+        self.advance_all(ref_cycles);
+    }
+
     /// Drain and return pending edges from the TIMER0 domain.
     pub fn take_timer0_edges(&mut self) -> u32 {
         std::mem::take(&mut self.domains[DOMAIN_TIMER0].pending_edges)
@@ -431,6 +456,24 @@ mod tests {
     }
 
     // --- Edge emission ---------------------------------------------------
+
+    /// `advance_sys` counts clk_ref: at 150 MHz sys and 12 MHz ref, one
+    /// microsecond edge per 150 sys cycles, with the fraction of a ref
+    /// cycle carried across calls.
+    #[test]
+    fn advance_sys_counts_ref_cycles_and_carries_the_fraction() {
+        let mut t = TicksRegs::new_hardware_reset();
+        t.domains[DOMAIN_TIMER0].enable = true;
+        t.domains[DOMAIN_TIMER0].cycles = 12;
+        t.advance_sys(1_500, 150_000_000, 12_000_000);
+        assert_eq!(t.take_timer0_edges(), 10);
+        for _ in 0..75 {
+            t.advance_sys(2, 150_000_000, 12_000_000);
+        }
+        assert_eq!(t.take_timer0_edges(), 1, "75 calls of 2 sys cycles are 12 ref cycles");
+        t.advance_sys(1_000_000, 150_000_000, 12_000_000);
+        assert_eq!(t.take_timer0_edges(), 6_666);
+    }
 
     #[test]
     fn cycles_12_emits_one_edge_per_12_sys_clks() {

@@ -2340,6 +2340,51 @@ impl Emulator {
         self.bus.write32(addr, value);
     }
 
+    /// Program counter of core `idx` in either execution model, read
+    /// between runs: a harness can show where the firmware is.
+    pub fn live_pc(&self, idx: usize) -> Option<u32> {
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(t) = self.threaded.as_ref() {
+            return t.core_pc(idx as u8);
+        }
+        self.cores.get(idx).map(|c| c.regs.pc())
+    }
+
+    /// Connect or disconnect the USB host in either execution model:
+    /// VBUS and the host's terminations follow.
+    pub fn usb_plug(&mut self, present: bool) {
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(t) = self.threaded.as_ref() {
+            t.usb_plug(present);
+            return;
+        }
+        self.bus.usb_plug(present);
+    }
+
+    /// Advance a USB host model to `now_us` of emulated time against the
+    /// USB controller and raise USBCTRL_IRQ when its line is high after,
+    /// in either execution model. Call it between `run` calls. Returns
+    /// true when the host touched the device.
+    pub fn usb_host_poll<H: picoem_common::usb::UsbHost + ?Sized>(&mut self, host: &mut H, now_us: u64) -> bool {
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(t) = self.threaded.as_ref() {
+            return t.usb_host_poll(host, now_us);
+        }
+        self.bus.usb_host_poll(host, now_us)
+    }
+
     /// Read a 32-bit word from an MMIO address via the bus. Charges zero
     /// emulator cycles (intended for setup code running outside `run()`).
     ///
@@ -2351,6 +2396,14 @@ impl Emulator {
     /// are for confirmation only and should be chosen carefully to avoid
     /// disturbing the peripheral's state.
     pub fn mmio_read32(&mut self, addr: u32) -> u32 {
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(t) = self.threaded.as_ref() {
+            return t.mmio_read32(addr);
+        }
         self.assert_not_placeholder();
         // Mirror the `step()` stash so PLL CS reads observe the current
         // cycle count when the harness reads MMIO outside the step path.

@@ -40,7 +40,7 @@ threading = []
 testing = []
 # Cranelift backend for the block engine, JIT HLD Stage 2. Off by default;
 # without it blocks run on the micro-op loop.
-jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
+jit = ["picoem-common/jit", "dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 
 [dependencies]
 picoem-common = { version = "0.2", path = "../picoem-common" }

@@ -31,8 +31,18 @@ test-hooks = []
 # work that needs the per-edge counters.
 pio-pad-diag = []
 
+# The ISA-independent half of the block JITs: Cranelift code memory, the
+# entry trampoline, link cells and compile threads. The chip crates turn it
+# on from their own `jit` features.
+jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
+
 [dependencies]
 tracing = { workspace = true }
+cranelift-codegen = { version = "0.138", optional = true }
+cranelift-frontend = { version = "0.138", optional = true }
+cranelift-jit = { version = "0.138", optional = true }
+cranelift-module = { version = "0.138", optional = true }
+cranelift-native = { version = "0.138", optional = true }
 
 # Worker-thread affinity FFI for `threaded::worker::pin_to_host_core`
 # (2026-04-30 Threaded Helpers Pull-Up HLD V1). Same per-OS deps already

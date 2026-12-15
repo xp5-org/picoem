@@ -1,3 +1,4 @@
+pub mod block;
 pub mod bus_trait;
 pub(crate) mod coprocessor;
 pub(crate) mod decode;
@@ -8,6 +9,8 @@ mod execute_fpu;
 #[cfg(test)]
 pub(crate) mod execute_fpu;
 pub(crate) mod execute_thumb32;
+#[cfg(feature = "histogram")]
+pub mod histogram;
 pub mod registers;
 
 use std::sync::Arc;
@@ -37,7 +40,7 @@ pub use crate::sio::Interp;
 /// register files. Lives on `CortexM33` so each core has its own copy;
 /// the shared `Sio` owns only truly cross-core state (FIFO, spinlocks,
 /// doorbells, MTIME, GPIO). Phase 3 Stage 3 (LLD V7 §6).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PerCoreSio {
     pub divider: Divider,
     pub interp: [Interp; 2],
@@ -205,7 +208,7 @@ pub(crate) enum Fault {
 }
 
 /// Per-core access counters for workload characterization (Phase 0a).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CoreCounters {
     pub decode_execute_cycles: u64,
     /// Instructions retired through `step_serial`.
@@ -261,7 +264,7 @@ pub struct IdleSnap {
 
 /// Bitwise equality of two register files. S registers compare by bit
 /// pattern, so a NaN equals itself.
-fn regs_identical(a: &Registers, b: &Registers) -> bool {
+pub(crate) fn regs_identical(a: &Registers, b: &Registers) -> bool {
     a.r == b.r
         && a.xpsr == b.xpsr
         && a.primask == b.primask
@@ -351,6 +354,8 @@ pub struct CortexM33 {
     /// Snapshots taken plus failed compares this slice; the detector backs
     /// off after a few.
     pub(crate) idle_fails: u8,
+    /// The last head visited that was not the snapshot's: pc, SP, LR.
+    pub(crate) idle_last_head: (u32, u32, u32),
     /// Enables the exact idle-loop skip in the Serial scheduler, default on.
     /// Off executes every iteration, for A/B checks.
     pub idle_skip: bool,
@@ -421,6 +426,9 @@ pub struct CortexM33 {
     pub(crate) last_fetch_addr: u32,
     /// The XIP word this core fetched last; a fetch of the same word costs nothing more.
     pub(crate) xip_word: u32,
+    /// Instruction mix of everything this core executes.
+    #[cfg(feature = "histogram")]
+    pub hist: histogram::Histogram,
     /// Per-core SIO state — DIV and INTERP register files. Phase 3
     /// Stage 3 (LLD V7 §6): moved off `Sio` because each core sees
     /// its own divider and interpolator state. DIV/INTERP MMIO
@@ -449,6 +457,9 @@ pub struct CortexM33 {
     /// cache coherence would require inter-thread synchronization
     /// otherwise.
     pub(crate) decode_cache: Box<[crate::bus::DecodedOp; crate::bus::DECODE_CACHE_SIZE]>,
+    /// Pre-decoded blocks for the Serial scheduler, `None` while blocks are
+    /// off. Follows every decode-cache invalidation; see [`block`].
+    pub(crate) blocks: Option<Box<block::BlockCache>>,
     /// Per-core workload counters (Phase 0a instrumentation).
     pub counters: CoreCounters,
     /// Bootrom `reboot` hook PC in **Secure** state (HLD V5 §"Component
@@ -505,6 +516,7 @@ impl CortexM33 {
             idle_dirty: true,
             idle_snap: None,
             idle_fails: 0,
+            idle_last_head: (u32::MAX, 0, 0),
             idle_skip: true,
             irq_check_due: true,
             it_state: 0,
@@ -520,8 +532,11 @@ impl CortexM33 {
             peer_reservation_hit: false,
             last_fetch_addr: u32::MAX,
             xip_word: u32::MAX,
+            #[cfg(feature = "histogram")]
+            hist: histogram::Histogram::default(),
             sio_local: PerCoreSio::default(),
             decode_cache,
+            blocks: None,
             counters: CoreCounters::default(),
             bootrom_reboot_hook_pc_s: None,
             bootrom_reboot_hook_pc_ns: None,
@@ -751,11 +766,17 @@ impl CortexM33 {
         if self.idle_tracking {
             let s = self.idle_snap.as_deref().unwrap();
             // The same head from another call site or stack depth is a
-            // different point in the pass, not a repeat.
+            // different point in the pass, not a repeat. Another head
+            // visited twice running is a loop of its own that the
+            // snapshot's head is not in, such as a spin entered through
+            // calls: move the snapshot there.
             if s.pc != pc || s.regs.r[13] != self.regs.r[13] || s.regs.r[14] != self.regs.r[14] {
-                return; // another head inside the same clean stretch
-            }
-            if self.pending_fault.is_none()
+                let head = (pc, self.regs.r[13], self.regs.r[14]);
+                if self.idle_last_head != head {
+                    self.idle_last_head = head;
+                    return; // another head inside the same clean stretch
+                }
+            } else if self.pending_fault.is_none()
                 && self.it_state == s.it_state
                 && self.exclusive_address == s.exclusive_address
                 && self.secure == s.secure
@@ -802,11 +823,12 @@ impl CortexM33 {
                 s.counters = self.counters.clone();
                 self.idle_log.clear();
                 return;
+            } else {
+                // Same point in the pass, different state: re-take the
+                // snapshot here, since scratch registers left over from
+                // before it are the usual difference.
+                self.idle_fails += 1;
             }
-            // Same point in the pass, different state: re-take the snapshot
-            // here, since scratch registers left over from before it are
-            // the usual difference.
-            self.idle_fails += 1;
         }
         // Every snapshot costs a clone and every miss a compare, so a slice
         // whose loops never repeat backs off after a few.
@@ -882,6 +904,7 @@ impl CortexM33 {
     pub(crate) fn idle_slice_start(&mut self) {
         self.idle_dirty = true;
         self.idle_fails = 0;
+        self.idle_last_head = (u32::MAX, 0, 0);
         self.idle_drop_snapshot();
     }
 
@@ -996,6 +1019,9 @@ impl CortexM33 {
     pub fn invalidate_decode_cache_entries(&mut self, addrs: &[u32]) {
         use crate::bus::{DECODE_CACHE_SIZE, DecodedOp, is_cacheable_pc};
         const MASK: u32 = (DECODE_CACHE_SIZE as u32) - 1;
+        if let Some(b) = self.blocks.as_mut() {
+            b.invalidate(addrs);
+        }
         let empty = DecodedOp::empty();
         for &addr in addrs {
             // Invalidate both the slot covering this halfword and the
@@ -1031,6 +1057,9 @@ impl CortexM33 {
         if regions == 0 {
             return;
         }
+        if let Some(b) = self.blocks.as_mut() {
+            b.invalidate_regions(regions);
+        }
         let empty = DecodedOp::empty();
         if regions & BULK != 0 {
             for slot in self.decode_cache.iter_mut() {
@@ -1062,6 +1091,9 @@ impl CortexM33 {
     /// everything, such as the `ISB` handler).
     pub fn invalidate_decode_cache_all(&mut self) {
         use crate::bus::DecodedOp;
+        if let Some(b) = self.blocks.as_mut() {
+            b.clear();
+        }
         let empty = DecodedOp::empty();
         for slot in self.decode_cache.iter_mut() {
             *slot = empty;

@@ -1,0 +1,20 @@
+[package]
+name = "picoem-usbterm"
+version = "0.1.0"
+edition = "2021"
+description = "Runs an RP2040 or RP2350 firmware in picoem and puts its USB device on the host: exported over USB/IP for usbip attach, or bridged to TCP through the built-in CDC host"
+publish = false
+
+[dependencies]
+# Lives in the picoem checkout: tools/picoem-usbterm.
+picoem-common = { path = "../../crates/picoem-common" }
+rp2040-emu = { path = "../../crates/rp2040-emu", features = ["threading", "jit"] }
+rp2350-emu = { path = "../../crates/rp2350-emu", features = ["threading"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

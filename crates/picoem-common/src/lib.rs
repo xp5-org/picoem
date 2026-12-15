@@ -9,6 +9,10 @@ pub mod clock;
 pub mod clocks;
 pub mod divider;
 pub mod fifo;
+// The ISA-independent half of the block JITs: code memory, the entry
+// trampoline, link cells and the compile threads.
+#[cfg(feature = "jit")]
+pub mod jit;
 pub mod memory;
 pub mod pacer;
 pub mod pio;

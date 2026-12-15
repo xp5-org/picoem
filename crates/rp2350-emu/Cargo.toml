@@ -60,6 +60,10 @@ threading = []
 # declare `required-features = ["testing"]`. Callers outside of the
 # test tree should never enable this.
 testing = []
+# Instruction mix of the M33 cores, recorded per executed instruction:
+# encoding class, PC region, straight-line runs, literal loads, IT groups.
+# For the block JIT design; off by default, since it costs every instruction.
+histogram = []
 
 [dependencies]
 picoem-common = { version = "0.2", path = "../picoem-common" }

@@ -46,6 +46,7 @@ const CTRL_OVERF: u32 = 1 << 25;
 /// Two lanes (0, 1) plus three BASE registers. CTRL_LANE0 stores both
 /// the lane-0 control bits and the sticky OVERF flags in bits [25:23].
 /// CTRL_LANE1 holds only lane-1 control bits; its bits [25:23] read 0.
+#[derive(Clone)]
 pub struct Interp {
     /// ACCUM0, ACCUM1.
     pub accum: [u32; 2],

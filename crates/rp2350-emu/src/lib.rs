@@ -148,6 +148,7 @@ mod tests_narrow;
 
 pub use self::bus::Bus;
 pub use self::core::CoreCounters;
+pub use self::core::block::{BlockMode, BlockStats};
 pub use self::core::CortexM33;
 pub use self::core_riscv::Hazard3;
 pub use self::memory::Memory;
@@ -686,6 +687,70 @@ impl Emulator {
     /// XIP cache hits and misses, QMI transfers by kind and the stall they cost.
     pub fn xip_stats(&self) -> crate::peripherals::xip_timing::XipStats {
         self.bus.xip.stats
+    }
+
+    /// Both M33 cores' instruction mix since the last reset, open runs closed.
+    #[cfg(feature = "histogram")]
+    pub fn histogram(&mut self) -> crate::core::histogram::Histogram {
+        let mut h = crate::core::histogram::Histogram::default();
+        if let Cores::Arm(c) = &mut self.cores {
+            for core in c.iter_mut() {
+                core.hist.flush();
+                h.add(&core.hist);
+            }
+        }
+        h
+    }
+
+    /// Clears both M33 cores' instruction mix.
+    #[cfg(feature = "histogram")]
+    pub fn histogram_reset(&mut self) {
+        if let Cores::Arm(c) = &mut self.cores {
+            for core in c.iter_mut() {
+                core.hist = crate::core::histogram::Histogram::default();
+            }
+        }
+    }
+
+    /// Selects how the Serial scheduler runs the Arm cores: the interpreter
+    /// alone, pre-decoded blocks, or blocks each checked against the
+    /// interpreter. Changing it drops any blocks built so far. The Threaded
+    /// model and the RISC-V cores always interpret.
+    pub fn set_block_mode(&mut self, mode: BlockMode) {
+        if let Cores::Arm(c) = &mut self.cores {
+            for core in c.iter_mut() {
+                core.blocks = match mode {
+                    BlockMode::Off => None,
+                    m => Some(Box::new(crate::core::block::BlockCache::new(m))),
+                };
+            }
+        }
+    }
+
+    /// Block counters summed over both Arm cores.
+    pub fn block_stats(&self) -> BlockStats {
+        let mut t = BlockStats::default();
+        if let Cores::Arm(c) = &self.cores {
+            for core in c.iter() {
+                if let Some(b) = core.blocks.as_ref() {
+                    t.add(&b.stats);
+                }
+            }
+        }
+        t
+    }
+
+    /// Check-mode mismatch reports from both Arm cores, first ones first.
+    pub fn block_reports(&self) -> Vec<String> {
+        let mut r = Vec::new();
+        if let Cores::Arm(c) = &self.cores {
+            for core in c.iter() {
+                if let Some(b) = core.blocks.as_ref() {
+                    r.extend(b.reports.iter().cloned());
+                }
+            }
+        }
+        r
     }
 
     /// Advance the system by one quantum. Each core runs atomically —
@@ -1765,6 +1830,54 @@ impl Emulator {
         }
     }
 
+    /// Program counter of core `idx` in either execution model, read
+    /// between runs: a harness can show where the firmware is.
+    pub fn live_pc(&self, idx: usize) -> Option<u32> {
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(t) = self.threaded.as_ref() {
+            return t.core_pc(idx as u8);
+        }
+        match &self.cores {
+            Cores::Arm(c) => c.get(idx).map(|c| c.regs.pc()),
+            Cores::RiscV(_) => None,
+        }
+    }
+
+    /// Connect or disconnect the USB host in either execution model:
+    /// VBUS and the host's terminations follow.
+    pub fn usb_plug(&mut self, present: bool) {
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(t) = self.threaded.as_ref() {
+            t.usb_plug(present);
+            return;
+        }
+        self.bus.usb_plug(present);
+    }
+
+    /// Advance a USB host model to `now_us` of emulated time against the
+    /// USB controller and raise USBCTRL_IRQ when its line is high after,
+    /// in either execution model. Call it between `run` calls. Returns
+    /// true when the host touched the device.
+    pub fn usb_host_poll<H: picoem_common::usb::UsbHost + ?Sized>(&mut self, host: &mut H, now_us: u64) -> bool {
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(t) = self.threaded.as_ref() {
+            return t.usb_host_poll(host, now_us);
+        }
+        self.bus.usb_host_poll(host, now_us)
+    }
+
     /// Read a 32-bit word from an MMIO address via the bus. Charges zero
     /// emulator cycles (intended for setup code running outside `run()`).
     ///
@@ -1776,6 +1889,14 @@ impl Emulator {
     /// are for confirmation only and should be chosen carefully to avoid
     /// disturbing the peripheral's state.
     pub fn mmio_read32(&mut self, addr: u32) -> u32 {
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(t) = self.threaded.as_mut() {
+            return t.mmio_read32(addr);
+        }
         self.assert_not_placeholder();
         // Mirror the `step()` stash so PLL CS reads observe the current
         // cycle count when the harness reads MMIO outside the step path.
@@ -1818,9 +1939,15 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
         // The hit flag is cleared at the end of each slice, below.
         cs[core_id].peer_reservation = cs[1 - core_id].exclusive_address.map(|a| a & !3);
         let mut asleep = cs[core_id].is_halted() || cs[core_id].is_wfe_waiting();
+        // Blocks skip the per-instruction GPIO log and the MMIO trace's PC
+        // tags, so either one turns them off.
+        let blocks = cs[core_id].blocks.is_some() && bus.sio_out_log.is_none() && !bus.mmio_trace_enabled;
         while !asleep && cs[core_id].cycles < target {
-            let pc0 = cs[core_id].regs.pc();
-            let check = cs[core_id].step_serial(bus);
+            let (pc0, check) = if blocks {
+                cs[core_id].run_blocks(bus, target)
+            } else {
+                (cs[core_id].regs.pc(), cs[core_id].step_serial(bus))
+            };
             if let Some(log) = bus.sio_out_log.as_mut() {
                 let now = (bus.sio.gpio_out, bus.sio.gpio_oe);
                 if now != bus.sio_out_last {
@@ -3271,8 +3398,17 @@ mod stage8_lib_residue {
     /// registers, cycle count, the word at 0x2000_0100 and the idle-skipped
     /// cycles.
     fn run_idle_prog(prog: &[u16], regs: &[(usize, u32)], cycles: u64, skip: bool) -> ([u32; 16], u64, u32, u64) {
+        run_idle_prog_timer(prog, regs, cycles, skip, false)
+    }
+
+    /// [`run_idle_prog`], with TIMER0 out of reset and counting when `timer`.
+    fn run_idle_prog_timer(prog: &[u16], regs: &[(usize, u32)], cycles: u64, skip: bool, timer: bool) -> ([u32; 16], u64, u32, u64) {
         let mut emu = Emulator::new(Config::default());
         emu.bus.atomics.set_halted(1);
+        if timer {
+            emu.mmio_write32(0x4002_3000, 1 << crate::bus::RESET_TIMER0);
+            emu.bus.ticks.domains[crate::peripherals::ticks::DOMAIN_TIMER0].enable = true;
+        }
         for (i, hw) in prog.iter().enumerate() {
             emu.bus.write16(0x2000_1000 + 2 * i as u32, *hw, 0);
         }
@@ -3350,6 +3486,52 @@ mod stage8_lib_residue {
         let off = run_idle_prog(&prog, &regs, 100_000, false);
         assert_eq!(on.3, 0);
         assert_eq!((on.0, on.1, on.2), (off.0, off.1, off.2));
+    }
+
+    /// pico-sdk busy_wait_until's inner loop polls TIMERAWH and TIMERAWL,
+    /// which hold still for the rest of a slice, so the loop is idle.
+    #[test]
+    fn idle_skip_collapses_timer_poll_loop() {
+        let prog = [
+            0x6A48, // 1000: ldr r0, [r1, #36]  TIMERAWH
+            0x4298, // 1002: cmp r0, r3
+            0xD102, // 1004: bne 100c
+            0x6A88, // 1006: ldr r0, [r1, #40]  TIMERAWL
+            0x4290, // 1008: cmp r0, r2
+            0xD3F9, // 100A: bcc 1000
+            0xE7FE, // 100C: b 100c
+        ];
+        let regs = [(1, 0x400B_0000), (2, 0xFFFF_FFFF), (3, 0)];
+        let on = run_idle_prog(&prog, &regs, 400_000, true);
+        let off = run_idle_prog(&prog, &regs, 400_000, false);
+        assert_eq!((on.0, on.1), (off.0, off.1));
+        assert!(on.3 > 300_000, "skipped only {} of 400000 cycles", on.3);
+    }
+
+    /// The shape of pico-sdk getchar_timeout_us: a side-effecting read,
+    /// calls that return to lower addresses, then a spin until the timer
+    /// moves, which it does only at the slice end. The snapshot first lands
+    /// on a return address, a head the spin never revisits; the detector
+    /// must move it to the spin's own head.
+    #[test]
+    fn idle_skip_collapses_spin_entered_after_a_call() {
+        let prog = [
+            0x6820, // 1000: ldr r0, [r4]       SIO spinlock 0, a side effect
+            0x47A8, // 1002: blx r5             -> f
+            0x47A8, // 1004: blx r5             -> f
+            0x6A8A, // 1006: ldr r2, [r1, #40]  TIMERAWL at entry
+            0x6A88, // 1008: ldr r0, [r1, #40]
+            0x4290, // 100A: cmp r0, r2
+            0xD0FC, // 100C: beq 1008
+            0xE7F7, // 100E: b 1000
+            0x4770, // 1010: f: bx lr
+        ];
+        let regs = [(1, 0x400B_0000), (4, 0xD000_0100), (5, 0x2000_1011)];
+        let on = run_idle_prog_timer(&prog, &regs, 400_000, true, true);
+        let off = run_idle_prog_timer(&prog, &regs, 400_000, false, true);
+        assert_eq!((on.0, on.1), (off.0, off.1));
+        assert!(on.0[2] > 50, "the timer moved: r2 = {}", on.0[2]);
+        assert!(on.3 > 300_000, "skipped only {} of 400000 cycles", on.3);
     }
 
     // ------------------- core_riscv accessor on RiscV emulator -------------------

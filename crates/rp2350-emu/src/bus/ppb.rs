@@ -211,7 +211,88 @@ impl Default for Ppb {
     }
 }
 
+impl Clone for Ppb {
+    fn clone(&self) -> Self {
+        let at = |a: &[AtomicU32; NVIC_BIT_WORDS]| std::array::from_fn(|i| AtomicU32::new(a[i].load(Ordering::Relaxed)));
+        Self {
+            vtor: self.vtor,
+            aircr: self.aircr,
+            scr: self.scr,
+            ccr: self.ccr,
+            shpr: self.shpr,
+            shcsr: self.shcsr,
+            cfsr: self.cfsr,
+            hfsr: self.hfsr,
+            mmfar: self.mmfar,
+            bfar: self.bfar,
+            cpacr: self.cpacr,
+            icsr: self.icsr,
+            fpccr: self.fpccr,
+            fpcar: self.fpcar,
+            fpdscr: self.fpdscr,
+            mpu_ctrl: self.mpu_ctrl,
+            mpu_rnr: self.mpu_rnr,
+            mpu_regions: self.mpu_regions,
+            sau_ctrl: self.sau_ctrl,
+            sau_rnr: self.sau_rnr,
+            sau_regions: self.sau_regions,
+            dwt_ctrl: self.dwt_ctrl,
+            dwt_cyccnt_base: self.dwt_cyccnt_base,
+            demcr: self.demcr,
+            latest_cycles: self.latest_cycles,
+            syst_csr: self.syst_csr,
+            syst_rvr: self.syst_rvr,
+            syst_cvr: self.syst_cvr,
+            last_systick_cycles: self.last_systick_cycles,
+            nvic_iser: at(&self.nvic_iser),
+            nvic_ispr: at(&self.nvic_ispr),
+            nvic_iabr: at(&self.nvic_iabr),
+            nvic_ipr: self.nvic_ipr,
+        }
+    }
+}
+
 impl Ppb {
+    /// Every field equal to `o`'s, the NVIC words by value.
+    pub(crate) fn same_state(&self, o: &Ppb) -> bool {
+        let at = |a: &[AtomicU32; NVIC_BIT_WORDS], b: &[AtomicU32; NVIC_BIT_WORDS]| {
+            (0..NVIC_BIT_WORDS).all(|i| a[i].load(Ordering::Relaxed) == b[i].load(Ordering::Relaxed))
+        };
+        self.vtor == o.vtor
+            && self.aircr == o.aircr
+            && self.scr == o.scr
+            && self.ccr == o.ccr
+            && self.shpr == o.shpr
+            && self.shcsr == o.shcsr
+            && self.cfsr == o.cfsr
+            && self.hfsr == o.hfsr
+            && self.mmfar == o.mmfar
+            && self.bfar == o.bfar
+            && self.cpacr == o.cpacr
+            && self.icsr == o.icsr
+            && self.fpccr == o.fpccr
+            && self.fpcar == o.fpcar
+            && self.fpdscr == o.fpdscr
+            && self.mpu_ctrl == o.mpu_ctrl
+            && self.mpu_rnr == o.mpu_rnr
+            && self.mpu_regions == o.mpu_regions
+            && self.sau_ctrl == o.sau_ctrl
+            && self.sau_rnr == o.sau_rnr
+            && self.sau_regions == o.sau_regions
+            && self.dwt_ctrl == o.dwt_ctrl
+            && self.dwt_cyccnt_base == o.dwt_cyccnt_base
+            && self.demcr == o.demcr
+            && self.latest_cycles == o.latest_cycles
+            && self.syst_csr == o.syst_csr
+            && self.syst_rvr == o.syst_rvr
+            && self.syst_cvr == o.syst_cvr
+            && self.last_systick_cycles == o.last_systick_cycles
+            && at(&self.nvic_iser, &o.nvic_iser)
+            && at(&self.nvic_ispr, &o.nvic_ispr)
+            && at(&self.nvic_iabr, &o.nvic_iabr)
+            && self.nvic_ipr == o.nvic_ipr
+    }
+
     /// Pack 4 consecutive SHPR bytes into a u32 (little-endian).
     fn pack_shpr(&self, start: usize) -> u32 {
         u32::from_le_bytes([

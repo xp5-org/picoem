@@ -291,6 +291,48 @@ fn classify_thumb32_misc_control_pure(hw0: u16, hw1: u16) -> bool {
     false
 }
 
+/// The decode-cache entry for the instruction `hw0`, `hw1` at `pc`, whose
+/// fetch added `extra_from_bus` wait states beyond the SRAM bank penalty.
+pub(crate) fn decoded_op(pc: u32, hw0: u16, hw1: u16, extra_from_bus: u8) -> DecodedOp {
+    let wide = is_wide(hw0);
+    // Raw SRAM bank penalty from the PC address, for a NON-sequential fetch;
+    // decode_execute decides whether to apply it at dispatch time.
+    let sram_fetch_penalty: u8 = {
+        let off = pc & 0x000F_FFFF;
+        if off < 0x8_0000 {
+            let bank = (off >> 2) & 7;
+            if bank == 2 || bank == 6 { 1 } else { 0 }
+        } else {
+            0
+        }
+    };
+    let flag_only = !wide && is_thumb16_flag_only(hw0);
+    let pure = classify_is_pure(hw0, hw1, wide);
+
+    let mut flags = 0u8;
+    if wide {
+        flags |= DecodedOp::FLAG_WIDE;
+    }
+    if pure {
+        flags |= DecodedOp::FLAG_PURE;
+    }
+    if flag_only {
+        flags |= DecodedOp::FLAG_FLAG_ONLY;
+    }
+    // BKPT 0xBExx and the hint space, 0xBFx0 or 0xF3AF wide, can halt
+    // or park the core without touching the bus.
+    if (!wide && ((hw0 & 0xFF00) == 0xBE00 || (hw0 & 0xFF0F) == 0xBF00)) || (wide && hw0 == 0xF3AF) {
+        flags |= DecodedOp::FLAG_SLEEPY;
+    }
+    if is_idle_clean_encoding(hw0, hw1, wide) {
+        flags |= DecodedOp::FLAG_IDLE_CLEAN;
+    }
+    if is_idle_store_encoding(hw0, hw1, wide) {
+        flags |= DecodedOp::FLAG_IDLE_STORE;
+    }
+    DecodedOp { tag: pc, hw0, hw1, fetch_wait: sram_fetch_penalty + extra_from_bus, flags }
+}
+
 impl CortexM33 {
     /// Fetch, decode, and execute one instruction. Returns cycle count.
     ///
@@ -380,6 +422,8 @@ impl CortexM33 {
         };
         // Outside an IT block the condition is AL.
         let cond_passed = if in_it { self.regs.condition_passed(cond) } else { true };
+        #[cfg(feature = "histogram")]
+        self.hist.record(pc, hw0, hw1, is_wide, in_it);
         self.last_op_pure = is_pure;
         self.last_op_sleepy = entry.is_sleepy();
         self.last_op_idle_clean = entry.is_idle_clean();
@@ -539,57 +583,12 @@ impl CortexM33 {
             };
         }
 
-        // Compute raw SRAM bank penalty from the PC address. This is the
-        // penalty for a NON-sequential fetch; the caller (decode_execute)
-        // decides whether to apply it based on sequentiality at dispatch
-        // time. bus.read16(pc) no longer accumulates sram_bank_wait.
-        let sram_fetch_penalty: u8 = {
-            let off = pc & 0x000F_FFFF;
-            if off < 0x8_0000 {
-                let bank = (off >> 2) & 7;
-                if bank == 2 || bank == 6 { 1 } else { 0 }
-            } else {
-                0
-            }
-        };
         // Capture any NON-SRAM fetch penalty (APB/XIP) that the bus read
         // may have accumulated.
         let extra_from_bus = bus.extra_wait_states().min(u8::MAX as u32) as u8;
         bus.reset_extra_wait_states();
-        let fetch_wait = sram_fetch_penalty + extra_from_bus;
 
-        let flag_only = !wide && is_thumb16_flag_only(hw0);
-        let pure = classify_is_pure(hw0, hw1, wide);
-
-        let mut flags = 0u8;
-        if wide {
-            flags |= DecodedOp::FLAG_WIDE;
-        }
-        if pure {
-            flags |= DecodedOp::FLAG_PURE;
-        }
-        if flag_only {
-            flags |= DecodedOp::FLAG_FLAG_ONLY;
-        }
-        // BKPT 0xBExx and the hint space, 0xBFx0 or 0xF3AF wide, can halt
-        // or park the core without touching the bus.
-        if (!wide && ((hw0 & 0xFF00) == 0xBE00 || (hw0 & 0xFF0F) == 0xBF00)) || (wide && hw0 == 0xF3AF) {
-            flags |= DecodedOp::FLAG_SLEEPY;
-        }
-        if is_idle_clean_encoding(hw0, hw1, wide) {
-            flags |= DecodedOp::FLAG_IDLE_CLEAN;
-        }
-        if is_idle_store_encoding(hw0, hw1, wide) {
-            flags |= DecodedOp::FLAG_IDLE_STORE;
-        }
-
-        let entry = DecodedOp {
-            tag: pc,
-            hw0,
-            hw1,
-            fetch_wait,
-            flags,
-        };
+        let entry = decoded_op(pc, hw0, hw1, extra_from_bus);
 
         if is_cacheable_pc(pc) {
             let slot = ((pc >> 1) & CACHE_INDEX_MASK) as usize;

@@ -459,3 +459,174 @@ fn slot_time_matches_full_speed() {
     assert!((50..=65).contains(&t), "64-byte packet about 57 us at 12 Mbit/s, got {t}");
     assert!(cdc_host::slot_us(0) < 10);
 }
+
+// ---- USB/IP server against the same device stack ---------------------------
+
+mod usbip_server {
+    use super::*;
+    use crate::usb::usbip::{ServerState, UsbIpServer};
+    use crate::usb::UsbHost;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpStream;
+
+    struct Rig {
+        u: UsbCtrl,
+        dev: MiniDev,
+        srv: UsbIpServer,
+        t: u64,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let srv = UsbIpServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            Rig { u: attached(), dev: MiniDev::default(), srv, t: 0 }
+        }
+        fn run(&mut self, us: u64) {
+            let end = self.t + us;
+            while self.t < end {
+                UsbHost::poll(&mut self.srv, &mut self.u, self.t);
+                while self.u.irq_level() {
+                    self.dev.service(&mut self.u);
+                }
+                self.dev.task(&mut self.u);
+                self.t += 5;
+            }
+        }
+        fn connect(&mut self) -> TcpStream {
+            let c = TcpStream::connect(self.srv.local_addr().unwrap()).unwrap();
+            c.set_nonblocking(true).unwrap();
+            c
+        }
+        /// Run the bus until `n` bytes arrive from the server.
+        fn read(&mut self, c: &mut TcpStream, n: usize) -> Vec<u8> {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            for _ in 0..20_000 {
+                if got.len() >= n {
+                    break;
+                }
+                match c.read(&mut buf[..n - got.len()]) {
+                    Ok(0) => panic!("server closed the connection, log {:?}", self.srv.log),
+                    Ok(k) => got.extend_from_slice(&buf[..k]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => self.run(100),
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            assert_eq!(got.len(), n, "short reply, log {:?}", self.srv.log);
+            got
+        }
+    }
+
+    fn be32(b: &[u8], o: usize) -> u32 {
+        u32::from_be_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    fn submit(seq: u32, dir_in: bool, ep: u32, len: u32, setup: [u8; 8], data: &[u8]) -> Vec<u8> {
+        let mut m = Vec::new();
+        for v in [1u32, seq, 0x0001_0005, dir_in as u32, ep, 0, len, 0, 0, 0] {
+            m.extend_from_slice(&v.to_be_bytes());
+        }
+        m.extend_from_slice(&setup);
+        m.extend_from_slice(data);
+        m
+    }
+
+    /// A RET_SUBMIT: status, actual length and the IN data.
+    fn ret(rig: &mut Rig, c: &mut TcpStream, seq: u32, dir_in: bool) -> (i32, Vec<u8>) {
+        let h = rig.read(c, 48);
+        assert_eq!(be32(&h, 0), 3, "RET_SUBMIT");
+        assert_eq!(be32(&h, 4), seq);
+        let status = be32(&h, 20) as i32;
+        let actual = be32(&h, 24) as usize;
+        let data = if dir_in && actual > 0 { rig.read(c, actual) } else { Vec::new() };
+        (status, data)
+    }
+
+    #[test]
+    fn usbip_server_lists_imports_and_runs_urbs() {
+        let mut rig = Rig::new();
+        rig.run(150_000);
+        assert_eq!(rig.srv.state, ServerState::Exported, "log {:?}", rig.srv.log);
+        assert_eq!(rig.u.dev_addr(), rig.srv.address);
+
+        // OP_REQ_DEVLIST: one device, 2e8a:000a, two interfaces.
+        let mut c = rig.connect();
+        c.write_all(&[0x01, 0x11, 0x80, 0x05, 0, 0, 0, 0]).unwrap();
+        let h = rig.read(&mut c, 12);
+        assert_eq!(&h[..8], &[0x01, 0x11, 0x00, 0x05, 0, 0, 0, 0]);
+        assert_eq!(be32(&h, 8), 1);
+        let d = rig.read(&mut c, 312 + 8);
+        assert_eq!(&d[256..259], b"1-1");
+        assert_eq!(&d[300..304], &[0x2E, 0x8A, 0x00, 0x0A]);
+        assert_eq!(d[311], 2, "bNumInterfaces");
+        assert_eq!(&d[312..315], &[0x02, 0x02, 0x00], "CDC comm interface");
+        drop(c);
+        rig.run(1_000);
+
+        // OP_REQ_IMPORT of 1-1.
+        let mut c = rig.connect();
+        let mut req = vec![0x01, 0x11, 0x80, 0x03, 0, 0, 0, 0];
+        let mut busid = b"1-1".to_vec();
+        busid.resize(32, 0);
+        req.extend_from_slice(&busid);
+        c.write_all(&req).unwrap();
+        let r = rig.read(&mut c, 8 + 312);
+        assert_eq!(&r[..8], &[0x01, 0x11, 0x00, 0x03, 0, 0, 0, 0]);
+        assert!(rig.srv.is_imported());
+
+        // Control IN: the device descriptor.
+        c.write_all(&submit(1, true, 0, 18, [0x80, 6, 0, 1, 0, 0, 18, 0], &[])).unwrap();
+        let (st, data) = ret(&mut rig, &mut c, 1, true);
+        assert_eq!((st, data), (0, DEV_DESC.to_vec()));
+
+        // A request the device stalls.
+        c.write_all(&submit(2, true, 0, 2, [0x80, 0, 0, 0, 0, 0, 2, 0], &[])).unwrap();
+        assert_eq!(ret(&mut rig, &mut c, 2, true).0, -32, "STALL is -EPIPE");
+
+        // SET_CONFIGURATION, then line coding as cdc_acm sends it.
+        c.write_all(&submit(3, false, 0, 0, [0x00, 9, 1, 0, 0, 0, 0, 0], &[])).unwrap();
+        assert_eq!(ret(&mut rig, &mut c, 3, false).0, 0);
+        assert!(rig.dev.configured);
+        let lc = [0x00, 0xC2, 0x01, 0x00, 0, 0, 8];
+        c.write_all(&submit(4, false, 0, 7, [0x21, 0x20, 0, 0, 0, 0, 7, 0], &lc)).unwrap();
+        assert_eq!(ret(&mut rig, &mut c, 4, false), (0, Vec::new()));
+        assert_eq!(rig.dev.line_coding, lc.to_vec());
+
+        // Bulk IN queued first waits; bulk OUT of 100 bytes is echoed.
+        let msg: Vec<u8> = (0..100u8).collect();
+        c.write_all(&submit(5, true, 2, 64, [0; 8], &[])).unwrap();
+        c.write_all(&submit(6, false, 2, msg.len() as u32, [0; 8], &msg)).unwrap();
+        let mut echoed = Vec::new();
+        let mut want_seq = vec![5u32, 7];
+        let mut out_done = false;
+        c.write_all(&submit(7, true, 2, 64, [0; 8], &[])).unwrap();
+        while echoed.len() < msg.len() || !out_done {
+            let h = rig.read(&mut c, 48);
+            let seq = be32(&h, 4);
+            let actual = be32(&h, 24) as usize;
+            assert_eq!(be32(&h, 20), 0);
+            if seq == 6 {
+                assert_eq!(actual, 100);
+                out_done = true;
+                continue;
+            }
+            assert_eq!(seq, want_seq.remove(0), "IN URBs complete in order");
+            echoed.extend(rig.read(&mut c, actual));
+        }
+        assert_eq!(echoed, msg);
+        assert_eq!(rig.srv.stats.seq_errors, 0);
+
+        // Unlink a waiting bulk IN.
+        c.write_all(&submit(8, true, 2, 64, [0; 8], &[])).unwrap();
+        rig.run(2_000);
+        let mut un = Vec::new();
+        for v in [2u32, 9, 0x0001_0005, 0, 0, 8] {
+            un.extend_from_slice(&v.to_be_bytes());
+        }
+        un.resize(48, 0);
+        c.write_all(&un).unwrap();
+        let h = rig.read(&mut c, 48);
+        assert_eq!((be32(&h, 0), be32(&h, 4), be32(&h, 20) as i32), (4, 9, -104));
+        assert_eq!(rig.srv.urbs_pending(), 0);
+    }
+}

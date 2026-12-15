@@ -36,10 +36,9 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I8, I16, I32, I64};
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, SigRef, Signature, Type, Value};
 use cranelift_codegen::isa::CallConv;
-use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Module, default_libcall_names};
+use cranelift_jit::JITModule;
+use cranelift_module::Module;
 
 use super::{Block, CheckLog, Ctx, K, Op, Upto};
 use crate::bus::Bus;
@@ -47,74 +46,17 @@ use crate::core::bus_trait::CoreBus;
 use crate::core::{CortexM0Plus, Fault, Registers};
 use crate::memory::SRAM_SIZE;
 
-/// The entry of a compiled block. Blocks use the tail calling convention,
-/// so a link is a jump; Rust enters one through [`enter`].
-pub(crate) type JitFn = std::num::NonZeroUsize;
+pub(crate) use picoem_common::jit::{JIT_MAX_BLOCKS, JitFn, Link, LinkArena};
 
 /// Runs the compiled block at the second argument on the first.
 pub(crate) type Enter = unsafe extern "C" fn(*mut JitState, usize);
 
-/// Code generation settings shared by the block modules and the entry
-/// trampoline.
-fn module(opt_level: &str, regalloc_fast: bool) -> Option<JITModule> {
-    let mut fb = settings::builder();
-    fb.set("use_colocated_libcalls", "false").ok()?;
-    fb.set("is_pic", "false").ok()?;
-    // Cranelift's tail calls need frame pointers.
-    fb.set("preserve_frame_pointers", "true").ok()?;
-    fb.set("opt_level", opt_level).ok()?;
-    if regalloc_fast {
-        fb.set("regalloc_algorithm", "single_pass").ok()?;
-    }
-    // Translations are checked against the interpreter instead; the IR
-    // verifier would double the compile time.
-    fb.set("enable_verifier", "false").ok()?;
-    let isa = cranelift_native::builder().ok()?.finish(settings::Flags::new(fb)).ok()?;
-    Some(JITModule::new(JITBuilder::with_isa(isa, default_libcall_names())))
-}
-
-/// The trampoline from the platform calling convention into a compiled
-/// block; `None` when it cannot be built. Built once per process, and its
-/// code memory is never freed.
+/// The shared trampoline into a compiled block, typed for [`JitState`].
 pub(crate) fn enter() -> Option<Enter> {
-    static ENTER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let p = *ENTER.get_or_init(|| {
-        let mut m = module("none", false)?;
-        let ptr = m.target_config().pointer_type();
-        let mut ctx = m.make_context();
-        ctx.func.signature.params.push(AbiParam::new(ptr));
-        ctx.func.signature.params.push(AbiParam::new(ptr));
-        let mut tail = m.make_signature();
-        tail.call_conv = CallConv::Tail;
-        tail.params.push(AbiParam::new(ptr));
-        let id = m.declare_anonymous_function(&ctx.func.signature).ok()?;
-        let mut fctx = FunctionBuilderContext::new();
-        {
-            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
-            let sig = b.import_signature(tail);
-            let e = b.create_block();
-            b.append_block_params_for_function_params(e);
-            b.switch_to_block(e);
-            let (st, code) = (b.block_params(e)[0], b.block_params(e)[1]);
-            b.ins().call_indirect(sig, code, &[st]);
-            b.ins().return_(&[]);
-            b.seal_all_blocks();
-            b.finalize(m.target_config());
-        }
-        m.define_function(id, &mut ctx).ok()?;
-        m.finalize_definitions().ok()?;
-        let p = m.get_finalized_function(id) as usize;
-        // The module owns the trampoline's code memory.
-        Box::leak(Box::new(m));
-        Some(p)
-    });
-    // SAFETY: `p` is the entry of a finalized function with the signature
-    // `Enter` describes.
-    p.map(|p| unsafe { std::mem::transmute::<usize, Enter>(p) })
+    // SAFETY: the trampoline passes its first argument through as a pointer
+    // without reading it, so the pointee type does not change the ABI.
+    picoem_common::jit::enter().map(|f| unsafe { std::mem::transmute::<picoem_common::jit::Enter, Enter>(f) })
 }
-
-/// Compiled blocks kept before the code memory is dropped and rebuilt.
-pub(crate) const JIT_MAX_BLOCKS: usize = 16384;
 
 /// Every page slow: the table used when the fast path is off.
 pub(crate) static ALL_SLOW: [u8; crate::bus::JIT_PAGES] = [0xFF; crate::bus::JIT_PAGES];
@@ -190,65 +132,9 @@ pub(crate) const END_STATIC: u32 = 1;
 /// another block may follow: BX, BLX, POP with PC, MOV and ADD to PC.
 pub(crate) const END_INTERP: u32 = 2;
 
-/// A direct way from one exit of a compiled block to the compiled block at
-/// the exit's target, which is fixed. The exit calls `code` when the
-/// link's epoch is the chain's, the budget left exceeds `need`, the
-/// target's `Block::entry_need`, and the exit flag is clear: what the
-/// dispatcher tests between two blocks, short of the pending-exception
-/// test, which only an exit flag or an executor instruction can change.
-/// A target before the exit's instruction is a loop head, and the link is
-/// followed only when the visit the dispatcher would make there is a
-/// no-op: `JitState::back` is set, the exception flag is clear and the
-/// head is busy at the branch, as `is_busy_head` decides. The dispatcher
-/// fills a link the first time it sees the exit followed by a compiled
-/// block.
-#[repr(C)]
-pub(crate) struct Link {
-    pub epoch: u64,
-    pub code: usize,
-    pub need: u64,
-    /// The target lies before the exit's instruction.
-    pub back: u32,
-    /// The target's PC and its slot in the busy-head table.
-    pub head: u32,
-    pub slot: u64,
-}
-
 const BUSY_PC: i32 = offset_of!((u32, u64), 0) as i32;
 const BUSY_UNTIL: i32 = offset_of!((u32, u64), 1) as i32;
 const BUSY_SIZE: i64 = size_of::<(u32, u64)>() as i64;
-
-/// The links of one emulator's compiled code. Compile threads take cells
-/// from it; only the emulator thread reads or writes what a cell holds.
-pub(crate) struct LinkArena {
-    cells: Box<[core::cell::UnsafeCell<Link>]>,
-    next: std::sync::atomic::AtomicUsize,
-}
-
-// SAFETY: `alloc` is atomic, and a cell's contents are touched only by the
-// emulator thread, through compiled code and the dispatcher.
-unsafe impl Sync for LinkArena {}
-unsafe impl Send for LinkArena {}
-
-impl LinkArena {
-    pub fn new() -> std::sync::Arc<Self> {
-        let cells = (0..4 * JIT_MAX_BLOCKS).map(|_| core::cell::UnsafeCell::new(Link { epoch: 0, code: 0, need: 0, back: 0, head: 0, slot: 0 })).collect();
-        std::sync::Arc::new(Self { cells, next: std::sync::atomic::AtomicUsize::new(0) })
-    }
-
-    /// A cell no compiled code holds yet, or null when none is left.
-    fn alloc(&self) -> *mut Link {
-        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.cells.get(i).map_or(std::ptr::null_mut(), |c| c.get())
-    }
-
-    /// Every cell is free again. The caller has dropped the code that
-    /// held them and moved the link epoch on, so what they hold is out of
-    /// date.
-    pub fn reset(&self) {
-        self.next.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-}
 
 /// `JitState::track`: fast loads are appended to the access buffer and
 /// inline TIMER reads call [`h_track`], as watch-mode tracking classifies
@@ -408,14 +294,8 @@ impl Jit {
     /// emulator's path, so the optimiser's cost is not paid in run time.
     pub fn new(async_compile: bool) -> Option<Self> {
         enter()?;
-        // On the emulator thread the optimiser doubles the compile time for
-        // little gain, so it is off there; on the worker thread its cost is
-        // off the emulator's path and the code is about 5% faster.
-        // `PICOEM_JIT_OPT=speed` or `none` sets it either way, `fast` picks
-        // the single-pass register allocator.
-        let opt = std::env::var("PICOEM_JIT_OPT").unwrap_or_default();
-        let level = if opt.contains("speed") || (async_compile && !opt.contains("none")) { "speed" } else { "none" };
-        let module = module(level, opt.contains("fast"))?;
+        let (level, fast) = picoem_common::jit::opt_settings(async_compile);
+        let module = picoem_common::jit::module(level, fast)?;
         let ptr = module.target_config().pointer_type();
         let mut sig_mem = module.make_signature();
         for t in [ptr, I32, I32, I32, I32] {
@@ -439,10 +319,8 @@ impl Jit {
         }
         sig_ret.returns.push(AbiParam::new(I64));
         let ctx = module.make_context();
-        let dump_pc = std::env::var("PICOEM_JIT_DUMP").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-        let perf_map = std::env::var_os("PICOEM_JIT_PERFMAP").and_then(|_| {
-            std::fs::OpenOptions::new().create(true).append(true).open(format!("/tmp/perf-{}.map", std::process::id())).ok()
-        });
+        let dump_pc = picoem_common::jit::dump_pc();
+        let perf_map = picoem_common::jit::perf_map();
         Some(Self { module, ctx, fctx: FunctionBuilderContext::new(), sig_mem, sig_interp, sig_fault, sig_track, sig_ret, compiled: 0, perf_map, dump_pc })
     }
 
@@ -485,116 +363,25 @@ impl Jit {
         self.compiled += 1;
         let p = self.module.get_finalized_function(id);
         if let Some(f) = self.perf_map.as_mut() {
-            use std::io::Write;
-            let _ = writeln!(f, "{:x} {:x} jit_block_{:08x}", p as usize, size, blk.pc);
+            picoem_common::jit::perf_map_add(f, p as usize, size, blk.pc);
         }
         JitFn::new(p as usize)
     }
 }
 
-/// A compile the worker finished: the block's cache slot and id, and its
-/// code, `None` when it did not compile.
-pub(crate) struct Done {
-    pub core: usize,
-    pub slot: usize,
-    pub id: u64,
-    pub code: Option<JitFn>,
-    epoch: u32,
-}
+/// Compile threads for RP2040 blocks; the flag marks core 0's blocks.
+pub(crate) type Worker = picoem_common::jit::Worker<Jit>;
 
-enum Req {
-    Compile { core: usize, slot: usize, blk: Block, core0: bool, epoch: u32, links: std::sync::Arc<LinkArena> },
-    /// Drop the code memory and start a new one.
-    Reset,
-}
-
-/// Threads that each own a [`Jit`] and compile the blocks sent to them, in
-/// order. The emulator thread installs each result into the block it was
-/// asked for, if that block is still in its slot.
-pub(crate) struct Worker {
-    txs: Vec<std::sync::mpsc::Sender<Req>>,
-    rx: std::sync::mpsc::Receiver<Done>,
-    /// The thread the next compile goes to.
-    next: usize,
-    /// Compiles sent and not yet collected.
-    pub pending: usize,
-    /// Compiles sent into the current code memories.
-    pub sent: usize,
-    /// Bumped by each reset; results from an older code memory are dropped
-    /// unread, since that memory is gone.
-    epoch: u32,
-}
-
-/// Compile threads per emulator. A block waits behind the ones asked
-/// before it, about a millisecond each, and runs on the micro-op loop
-/// until its turn; two threads halve that wait.
-const WORKERS: usize = 2;
-
-impl Worker {
-    pub fn spawn() -> Self {
-        let (wtx, rx) = std::sync::mpsc::channel::<Done>();
-        let mut txs = Vec::new();
-        for k in 0..WORKERS {
-            let (tx, wrx) = std::sync::mpsc::channel::<Req>();
-            let wtx = wtx.clone();
-            let run = move || {
-                let mut jit: Option<Jit> = None;
-                let mut none = false;
-                while let Ok(req) = wrx.recv() {
-                    match req {
-                        Req::Reset => jit = None,
-                        Req::Compile { core, slot, blk, core0, epoch, links } => {
-                            if jit.is_none() && !none {
-                                jit = Jit::new(true);
-                                none = jit.is_none();
-                            }
-                            let code = jit.as_mut().and_then(|j| j.compile(&blk, core0, &links));
-                            if wtx.send(Done { core, slot, id: blk.id, code, epoch }).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            };
-            // Without the thread its compiles never arrive, and the blocks
-            // stay on the micro-op loop.
-            if std::thread::Builder::new().name(format!("picoem-jit{k}")).spawn(run).is_ok() {
-                txs.push(tx);
-            }
-        }
-        Self { txs, rx, next: 0, pending: 0, sent: 0, epoch: 0 }
+impl picoem_common::jit::Compiler for Jit {
+    type Job = (Block, bool);
+    fn new_async() -> Option<Self> {
+        Jit::new(true)
     }
-
-    pub fn send(&mut self, core: usize, slot: usize, blk: Block, core0: bool, links: std::sync::Arc<LinkArena>) {
-        if self.txs.is_empty() {
-            return;
-        }
-        self.next = (self.next + 1) % self.txs.len();
-        if self.txs[self.next].send(Req::Compile { core, slot, blk, core0, epoch: self.epoch, links }).is_ok() {
-            self.pending += 1;
-            self.sent += 1;
-        }
+    fn job_id(job: &Self::Job) -> u64 {
+        job.0.id
     }
-
-    /// Ends the current code memories. The caller has dropped every
-    /// pointer into them.
-    pub fn reset(&mut self) {
-        for tx in &self.txs {
-            let _ = tx.send(Req::Reset);
-        }
-        self.epoch = self.epoch.wrapping_add(1);
-        self.sent = 0;
-    }
-
-    /// The next finished compile of the current code memories, if any.
-    pub fn poll(&mut self) -> Option<Done> {
-        while let Ok(d) = self.rx.try_recv() {
-            self.pending -= 1;
-            if d.epoch == self.epoch {
-                return Some(d);
-            }
-        }
-        None
+    fn compile(&mut self, job: &Self::Job, links: &LinkArena) -> Option<JitFn> {
+        Jit::compile(self, &job.0, job.1, links)
     }
 }
 

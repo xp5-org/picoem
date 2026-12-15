@@ -62,6 +62,22 @@
 //! Host mode is not modelled.
 
 pub mod cdc_host;
+pub mod usbip;
+
+/// The far end of the cable: a host model clocked by emulated time. The
+/// chip crates' `usb_host_poll` calls [`UsbHost::poll`] with the
+/// controller and raise the USB interrupt when its line is high after.
+pub trait UsbHost {
+    /// Advance the host to `now_us`. Returns true when it touched the
+    /// device.
+    fn poll(&mut self, dev: &mut UsbCtrl, now_us: u64) -> bool;
+}
+
+impl UsbHost for cdc_host::CdcHost {
+    fn poll(&mut self, dev: &mut UsbCtrl, now_us: u64) -> bool {
+        cdc_host::CdcHost::poll(self, dev, now_us)
+    }
+}
 
 /// USB control-register base, both chips.
 pub const USBCTRL_REGS_BASE: u32 = 0x5011_0000;

@@ -596,7 +596,7 @@ impl Blocks {
             let links = self.links.get_or_insert_with(jit::LinkArena::new).clone();
             let b = &mut self.cache[core][i];
             b.runs = JIT_HOT + 1;
-            w.send(core, i, b.for_compile(), core == 0, links);
+            w.send(core, i, (b.for_compile(), core == 0), links);
             return;
         }
         if self.backend.as_ref().is_some_and(|j| j.compiled >= jit::JIT_MAX_BLOCKS) {

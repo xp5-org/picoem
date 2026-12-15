@@ -14160,8 +14160,8 @@ mod stage9_residue {
     // core/nvic.rs — highest_priority_pending tie-break + empty
     // ============================================================
     //
-    // Lines 122 / 132 / 141 / 149 / 159 carry the `irq < 32` /
-    // `(irq as u32) < IRQ_COUNT` guards on the various accessors. The
+    // The accessors carry `irq < 32` / `(irq as u32) < NVIC_LINES`
+    // guards. The
     // OOB (FALSE) arms are well-covered; the corner is a real-pending
     // tie-break inside `highest_priority_pending`.
 
@@ -14205,36 +14205,31 @@ mod stage9_residue {
         assert_eq!(prio, 0x40);
     }
 
-    /// `clear_pending` boundary — calling with `irq == IRQ_COUNT`
-    /// hits the OOB-noop arm. Existing tests check 32/255 but not the
-    /// exact boundary. Drives line 113 col 12 false arm.
+    /// `clear_pending` at `NVIC_LINES`, the smallest invalid line, is a
+    /// no-op.
     #[test]
-    fn clear_pending_at_irq_count_boundary_is_noop() {
+    fn clear_pending_at_nvic_lines_boundary_is_noop() {
         use crate::core::nvic::Nvic;
         let mut n = Nvic::new();
-        // Pre-set every legal RP2040 line.
-        for i in 0..crate::irq::IRQ_COUNT as u8 {
+        for i in 0..crate::irq::NVIC_LINES as u8 {
             n.set_pending(i);
         }
-        // Clear at boundary IRQ_COUNT (the smallest invalid index for
-        // RP2040 — bits beyond IRQ_COUNT are RAZ/WI on real silicon).
-        n.clear_pending(crate::irq::IRQ_COUNT as u8);
-        // No-op — every previously-set bit is still pending.
-        for i in 0..crate::irq::IRQ_COUNT as u8 {
+        n.clear_pending(crate::irq::NVIC_LINES as u8);
+        for i in 0..crate::irq::NVIC_LINES as u8 {
             assert!(n.is_pending(i), "line {i} must remain pending");
         }
     }
 
     /// `clear_enabled` matching boundary check — drives line 141.
     #[test]
-    fn clear_enabled_at_irq_count_boundary_is_noop() {
+    fn clear_enabled_at_nvic_lines_boundary_is_noop() {
         use crate::core::nvic::Nvic;
         let mut n = Nvic::new();
-        for i in 0..crate::irq::IRQ_COUNT as u8 {
+        for i in 0..crate::irq::NVIC_LINES as u8 {
             n.set_enabled(i);
         }
-        n.clear_enabled(crate::irq::IRQ_COUNT as u8);
-        for i in 0..crate::irq::IRQ_COUNT as u8 {
+        n.clear_enabled(crate::irq::NVIC_LINES as u8);
+        for i in 0..crate::irq::NVIC_LINES as u8 {
             assert!(n.is_enabled(i), "line {i} must remain enabled");
         }
     }

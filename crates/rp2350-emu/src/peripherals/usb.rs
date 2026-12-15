@@ -11,8 +11,10 @@
 //! The bus asserts the line from `tick_peripherals` while `INTS` is
 //! non-zero and after each [`crate::Bus::usb_host_poll`], and resets the
 //! controller when firmware asserts `RESETS.USBCTRL`. The threaded
-//! execution model carries the registers and DPRAM but never raises the
-//! interrupt, so USB device firmware runs in the Serial model.
+//! model does the same: every holder of the `usb` lock publishes the
+//! line in `Peripherals::usb_irq_level`, and the coordinator raises the
+//! IRQ from that flag each quantum without taking the lock.
+//! `ThreadedEmulator::usb_host_poll` is the host side.
 
 use std::ops::{Deref, DerefMut};
 

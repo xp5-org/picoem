@@ -1294,27 +1294,8 @@ impl Bus {
         // TICKS runs unconditionally — there is no RESETS bit for the
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
-        // TICKS divides clk_ref, the 12 MHz XOSC, not clk_sys: convert sys
-        // cycles to ref cycles.
-        let sys_hz = self.clock_tree.sys_clk_hz.max(1) as u64;
-        let ref_hz = self.clock_tree.ref_clk_hz as u64;
-        let mut acc = self.ticks.ref_frac + (sys_clks as u64) * ref_hz;
-        // Subtract rather than divide for the usual small quantum: ref is 12 MHz
-        // against 150 MHz sys, about 5 ref cycles per 64 sys. Same result.
-        let ref_cycles = if acc < 8 * sys_hz {
-            let mut n = 0u32;
-            while acc >= sys_hz {
-                acc -= sys_hz;
-                n += 1;
-            }
-            n
-        } else {
-            let n = (acc / sys_hz) as u32;
-            acc %= sys_hz;
-            n
-        };
-        self.ticks.ref_frac = acc;
-        self.ticks.advance_all(ref_cycles);
+        self.ticks
+            .advance_sys(sys_clks, self.clock_tree.sys_clk_hz, self.clock_tree.ref_clk_hz);
 
         // MTIME (SIO §3.1.8) — drain RISCV TICKS edges and advance the
         // RISC-V platform timer. `Sio::tick_mtime_from_ticks` picks
@@ -1437,12 +1418,12 @@ impl Bus {
         self.usbctrl.set_host_present(present);
     }
 
-    /// Advance a CDC host on the USB port to `now_us` of emulated time,
+    /// Advance a USB host model on the port to `now_us` of emulated time,
     /// plugging it in on first use, and assert USBCTRL_IRQ if the
     /// controller's interrupt is high afterwards. While the controller is
     /// held in reset the device is not on the bus. Returns true when the
     /// host touched the device.
-    pub fn usb_host_poll(&mut self, host: &mut picoem_common::usb::cdc_host::CdcHost, now_us: u64) -> bool {
+    pub fn usb_host_poll<H: picoem_common::usb::UsbHost + ?Sized>(&mut self, host: &mut H, now_us: u64) -> bool {
         self.usbctrl.set_host_present(true);
         if self.is_held_in_reset_bit(RESET_USBCTRL) {
             return false;
@@ -1699,6 +1680,21 @@ impl Bus {
         }
         let off = a & 0x00FF_FFFF;
         if off < 0x8_2000 { Some((off >> 8) as usize) } else { None }
+    }
+
+    /// The halfword `read16` would fetch at `addr` for the block engine, read with no side
+    /// effect: main SRAM and the flash in the XIP windows. `None` where a fetch could fault or
+    /// has a side effect, XIP SRAM and PSRAM included, so no block starts or runs there.
+    pub(crate) fn peek_code16(&self, addr: u32) -> Option<u16> {
+        match addr >> 28 {
+            0x1 if Self::is_xip_sram(addr) || Self::psram_window(addr).is_some() || !self.flash_loaded => None,
+            0x1 => Some(self.memory.xip_read16(addr & 0x0FFF_FFFF)),
+            0x2 => {
+                let off = addr & 0x00FF_FFFF;
+                (off + 1 < SRAM_SIZE as u32).then(|| self.memory.sram_read16(off))
+            }
+            _ => None,
+        }
     }
 
     /// Records that `pc` and a possible second halfword were fetched into a

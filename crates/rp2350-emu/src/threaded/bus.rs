@@ -343,13 +343,17 @@ impl WorkerBus {
                 .unwrap()
                 .rosc_write(offset, val, alias),
 
-            0x4002_0000 => self
-                .shared
-                .peripherals
-                .resets
-                .lock()
-                .unwrap()
-                .resets_write(offset, val, alias),
+            0x4002_0000 => {
+                let p = &self.shared.peripherals;
+                let entered = p.resets.lock().unwrap().resets_write(offset, val, alias);
+                // Asserting a block's reset returns it to its reset state,
+                // as `Bus::resets_write` does.
+                if entered & (1u32 << crate::bus::RESET_USBCTRL) != 0 {
+                    let mut usb = p.usb.lock().unwrap();
+                    usb.usbctrl.reset();
+                    p.publish_usb_level(&usb);
+                }
+            }
             0x400D_0000 => self
                 .shared
                 .peripherals
@@ -488,13 +492,11 @@ impl WorkerBus {
                 {
                     return 0;
                 }
-                self.shared
-                    .peripherals
-                    .usb
-                    .lock()
-                    .unwrap()
-                    .usbctrl
-                    .read32(offset)
+                let p = &self.shared.peripherals;
+                let mut usb = p.usb.lock().unwrap();
+                let v = usb.usbctrl.read32(offset);
+                p.publish_usb_level(&usb);
+                v
             }
             USBCTRL_DPRAM_BASE => {
                 if self
@@ -596,12 +598,12 @@ impl WorkerBus {
                     return;
                 }
                 let mut ext_irqs = 0u64;
-                self.shared.peripherals.usb.lock().unwrap().usbctrl.write32(
-                    offset,
-                    val,
-                    alias,
-                    &mut ext_irqs,
-                );
+                {
+                    let p = &self.shared.peripherals;
+                    let mut usb = p.usb.lock().unwrap();
+                    usb.usbctrl.write32(offset, val, alias, &mut ext_irqs);
+                    p.publish_usb_level(&usb);
+                }
                 self.raise_irqs_shared(ext_irqs);
             }
             USBCTRL_DPRAM_BASE => {
@@ -616,13 +618,10 @@ impl WorkerBus {
                     return;
                 }
                 let dpram_off = (addr - USBCTRL_DPRAM_BASE) & (USBCTRL_DPRAM_SIZE - 1);
-                self.shared
-                    .peripherals
-                    .usb
-                    .lock()
-                    .unwrap()
-                    .usbctrl
-                    .write_dpram(dpram_off & !3, val, 4);
+                let p = &self.shared.peripherals;
+                let mut usb = p.usb.lock().unwrap();
+                usb.usbctrl.write_dpram(dpram_off & !3, val, 4);
+                p.publish_usb_level(&usb);
             }
             0x5020_0000 | 0x5030_0000 | 0x5040_0000 => {
                 // CPU→PIO writes are one-quantum-delayed: the command
@@ -2275,6 +2274,40 @@ mod tests {
                 bus.read32(USBCTRL_DPRAM_BASE + 0x100, 0),
                 0,
                 "DPRAM access dropped + reads 0 while USBCTRL held in reset",
+            );
+        }
+
+        /// A register write that raises the USBCTRL line publishes the
+        /// level for the coordinator and asserts the IRQ at once;
+        /// entering RESETS.USBCTRL resets the controller and drops it.
+        #[test]
+        fn ahb_usbctrl_publishes_irq_level_and_resets_on_reset_entry() {
+            use crate::bus::RESET_USBCTRL;
+            use crate::irq::IRQ_USBCTRL_IRQ;
+            use picoem_common::usb::{INTE, INTF};
+            let shared = fresh_shared();
+            let mut bus = WorkerBus::new(0, shared.clone());
+            release_usbctrl(&mut bus);
+            assert!(!shared.peripherals.usb_irq_level());
+
+            bus.write32(USBCTRL_REGS_BASE + INTE, 1, 0);
+            assert!(!shared.peripherals.usb_irq_level(), "enabled but nothing pending");
+            bus.write32(USBCTRL_REGS_BASE + INTF, 1, 0);
+            assert!(shared.peripherals.usb_irq_level(), "forced + enabled = line high");
+            assert_ne!(
+                shared.atomics.irq_pending_load(0) & (1u64 << IRQ_USBCTRL_IRQ),
+                0,
+                "the write raises USBCTRL_IRQ immediately",
+            );
+
+            // RESETS SET alias = +0x2000.
+            bus.write32(0x4002_2000, 1u32 << RESET_USBCTRL, 0);
+            assert!(!shared.peripherals.usb_irq_level(), "reset entry drops the line");
+            release_usbctrl(&mut bus);
+            assert_eq!(
+                bus.read32(USBCTRL_REGS_BASE + INTE, 0),
+                0,
+                "reset entry returned INTE to its reset value",
             );
         }
 

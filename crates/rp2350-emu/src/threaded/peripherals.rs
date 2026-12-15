@@ -38,6 +38,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use picoem_common::clocks::{ClockTree, pll_cs_read_with_lock, pll_should_arm_lock};
 
@@ -419,17 +420,22 @@ impl ResetsState {
         }
     }
 
-    /// RESETS write (alias-aware). Mirrors `Bus::resets_write`.
-    pub fn resets_write(&mut self, offset: u32, val: u32, alias: u32) {
-        if offset == 0x000 {
-            self.resets_state = match alias {
-                0 => val,
-                1 => self.resets_state ^ val,
-                2 => self.resets_state | val,
-                3 => self.resets_state & !val,
-                _ => val,
-            };
+    /// RESETS write (alias-aware). Mirrors `Bus::resets_write`. Returns
+    /// the bits that entered reset, so the caller can return those
+    /// blocks to their reset state.
+    pub fn resets_write(&mut self, offset: u32, val: u32, alias: u32) -> u32 {
+        if offset != 0x000 {
+            return 0;
         }
+        let before = self.resets_state;
+        self.resets_state = match alias {
+            0 => val,
+            1 => self.resets_state ^ val,
+            2 => self.resets_state | val,
+            3 => self.resets_state & !val,
+            _ => val,
+        };
+        self.resets_state & !before
     }
 
     /// True iff the peripheral whose bus base is `base` is currently
@@ -564,6 +570,11 @@ pub struct Peripherals {
     pub timers: Mutex<TimersState>,
     pub dma: Mutex<DmaState>,
     pub usb: Mutex<UsbState>,
+    /// USBCTRL interrupt level, `UsbCtrl::irq_level`, stored by every
+    /// holder of `usb` after it touches the controller. The coordinator
+    /// reads it each quantum to raise USBCTRL_IRQ without taking `usb`,
+    /// so a CPU worker or host poll holding that lock never stalls it.
+    pub usb_irq_level: AtomicBool,
     /// Legacy untyped register HashMap. Mirrors `Bus::peripheral_regs`
     /// (9–11 live call sites in `bus/mod.rs`). Phase 5 migrates the
     /// remaining sites and deletes this field.
@@ -586,8 +597,25 @@ impl Peripherals {
             timers: Mutex::new(TimersState::post_bootrom()),
             dma: Mutex::new(DmaState::post_bootrom()),
             usb: Mutex::new(UsbState::post_bootrom()),
+            usb_irq_level: AtomicBool::new(false),
             legacy: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+impl Peripherals {
+    /// Store the controller's interrupt level for the coordinator. Call
+    /// with the `usb` lock held, after any access that may change it.
+    #[inline]
+    pub fn publish_usb_level(&self, usb: &UsbState) {
+        self.usb_irq_level
+            .store(usb.usbctrl.irq_level(), Ordering::Release);
+    }
+
+    /// The interrupt level last stored by [`Self::publish_usb_level`].
+    #[inline]
+    pub fn usb_irq_level(&self) -> bool {
+        self.usb_irq_level.load(Ordering::Acquire)
     }
 }
 

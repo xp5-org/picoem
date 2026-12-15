@@ -64,13 +64,17 @@ pub const IRQ_I2C1_IRQ: u32 = 24;
 /// RTC alarm.
 pub const IRQ_RTC_IRQ: u32 = 25;
 
-/// Total number of RP2040 IRQ lines routed to the NVIC (0..=25).
+/// Number of peripheral IRQ lines, 0..=25.
 pub const IRQ_COUNT: u32 = 26;
 
-/// Bitmask of architecturally-implemented NVIC IRQ lines (bits 0..=25).
-/// Bits 26..31 are RAZ/WI on real silicon — apply this mask to writes
-/// that target ISER0/ICER0/ISPR0/ICPR0 to match that behaviour.
-pub const IRQ_LINE_MASK: u32 = (1 << IRQ_COUNT) - 1;
+/// Number of NVIC lines. Lines 26..=31 have no peripheral behind them;
+/// software pends and enables them like any other line, and pico-sdk
+/// claims them as user IRQs, for example to run TinyUSB's task for
+/// stdio over USB.
+pub const NVIC_LINES: u32 = 32;
+
+/// Bitmask of the NVIC lines that ISER0/ICER0/ISPR0/ICPR0 writes reach.
+pub const IRQ_LINE_MASK: u32 = u32::MAX;
 
 #[cfg(test)]
 mod tests {

@@ -1817,7 +1817,7 @@ impl Bus {
     /// USBCTRL_IRQ when the controller's interrupt is high afterwards.
     /// While the controller is held in reset the device is not on the bus.
     /// Returns true when the host touched the device.
-    pub fn usb_host_poll(&mut self, host: &mut picoem_common::usb::cdc_host::CdcHost, now_us: u64) -> bool {
+    pub fn usb_host_poll<H: picoem_common::usb::UsbHost + ?Sized>(&mut self, host: &mut H, now_us: u64) -> bool {
         self.usbctrl.set_host_present(true);
         if peripheral_dispatch::is_held_in_reset(self, USBCTRL_REGS_BASE) {
             return false;
@@ -3983,44 +3983,28 @@ mod tests {
     }
 
     #[test]
-    fn nvic_high_bits_razwi() {
-        // RP2040 has 26 IRQ lines (bits 0..=25). Writes to ISER0/ICER0/
-        // ISPR0/ICPR0 with bits 26..31 set must be silently dropped on
-        // real silicon (RAZ/WI). Reads naturally RAZ since the field
-        // never has high bits set.
+    fn nvic_user_lines_26_to_31_are_writable() {
+        // The NVIC has 32 lines. 26..=31 have no peripheral, and pico-sdk
+        // pends them from software as user IRQs, so all 32 bits latch.
         let mut bus = Bus::new();
-        // ISER0: write all-ones, expect only the 26 implemented bits.
         bus.write32(0xE000_E100, 0xFFFF_FFFF);
-        assert_eq!(bus.read32(0xE000_E100), 0x03FF_FFFF);
+        assert_eq!(bus.read32(0xE000_E100), 0xFFFF_FFFF);
         // ICER0: with all 26 enable bits set, an all-ones write must
         // clear them all (no high-bit residue gating the AND-NOT).
         bus.write32(0xE000_E180, 0xFFFF_FFFF);
         assert_eq!(bus.read32(0xE000_E100), 0);
         // ISPR0: same shape as ISER0 on the SET side.
         bus.write32(0xE000_E200, 0xFFFF_FFFF);
-        assert_eq!(bus.read32(0xE000_E200), 0x03FF_FFFF);
+        assert_eq!(bus.read32(0xE000_E200), 0xFFFF_FFFF);
         // ICPR0: same shape as ICER0 on the CLEAR side.
         bus.write32(0xE000_E280, 0xFFFF_FFFF);
         assert_eq!(bus.read32(0xE000_E200), 0);
 
-        // Force high bits into the field directly to exercise the
-        // clear-arm mask: without `val & IRQ_LINE_MASK` on the ICER0/
-        // ICPR0 arms, an all-ones write would clear the high bits too.
-        bus.nvics[0].enabled = 0xFFFF_FFFF;
-        bus.write32(0xE000_E180, 0xFFFF_FFFF); // ICER0 — should clear only bits 0..25
-        assert_eq!(
-            bus.read32(0xE000_E100),
-            0xFC00_0000,
-            "ICER0 must mask val before clearing — high bits preserved"
-        );
-
-        bus.nvics[0].pending = 0xFFFF_FFFF;
-        bus.write32(0xE000_E280, 0xFFFF_FFFF); // ICPR0 — should clear only bits 0..25
-        assert_eq!(
-            bus.read32(0xE000_E200),
-            0xFC00_0000,
-            "ICPR0 must mask val before clearing — high bits preserved"
-        );
+        // A user line pends and clears like a peripheral line.
+        bus.write32(0xE000_E200, 1 << 31);
+        assert_eq!(bus.read32(0xE000_E200), 1 << 31);
+        bus.write32(0xE000_E280, 1 << 31);
+        assert_eq!(bus.read32(0xE000_E200), 0);
     }
 
     // ----- ADC + PWM bus integration (Phase 3) --------------------------

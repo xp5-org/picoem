@@ -202,6 +202,12 @@ impl ThreadedEmulator {
         // Peripherals — take a ClocksState / ResetsState / IoState /
         // TimerState populated from the serial Bus's typed fields so the
         // first worker MMIO read sees firmware's pre-run pokes.
+        // The line stays low while USBCTRL is held in reset, so the
+        // coordinator can read the published level alone.
+        let usb_level = bus.usbctrl.irq_level()
+            && !bus
+                .resets
+                .is_held(crate::bus::peripheral_dispatch::RESET_USBCTRL);
         let peripherals = Arc::new(Peripherals {
             clocks: std::sync::Mutex::new(ClocksState {
                 clocks_regs: bus.clocks_regs,
@@ -219,6 +225,8 @@ impl ThreadedEmulator {
                 pads_bank0: bus.pads_bank0,
             }),
             timer: std::sync::Mutex::new(TimerState { regs: bus.timer }),
+            usb_irq_level: std::sync::atomic::AtomicBool::new(usb_level),
+            usb: std::sync::Mutex::new(bus.usbctrl),
             legacy: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
 
@@ -293,6 +301,10 @@ impl ThreadedEmulator {
             pio: threaded_pio,
             poisoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panic_info: Arc::new(std::sync::Mutex::new(None)),
+            parked: Arc::new(std::sync::Mutex::new([
+                Some(super::bus::CoreLocal::seed(bus.ppb[0].clone(), bus.nvics[0])),
+                Some(super::bus::CoreLocal::seed(bus.ppb[1].clone(), bus.nvics[1])),
+            ])),
             initial_ppb,
         });
 
@@ -325,10 +337,71 @@ impl ThreadedEmulator {
         }
     }
 
+    /// Read an MMIO register between `run_quanta_checked` calls, as core 0
+    /// would: a `WorkerBus` that takes core 0's parked state and parks it
+    /// again.
+    pub fn mmio_read32(&self, addr: u32) -> u32 {
+        use crate::core::bus_trait::CoreBus;
+        let mut bus = super::WorkerBus::new(self.shared.clone(), 0);
+        let v = bus.read32(addr);
+        bus.park();
+        v
+    }
+
+    /// Program counter of core `idx`, 0 or 1, read between
+    /// `run_quanta_checked` calls; `None` while one is in flight.
+    pub fn core_pc(&self, idx: u8) -> Option<u32> {
+        match idx {
+            0 => self.core0.as_ref().map(|c| c.regs.pc()),
+            1 => self.core1.as_ref().map(|c| c.regs.pc()),
+            _ => panic!("ThreadedEmulator::core_pc: idx must be 0 or 1"),
+        }
+    }
+
     /// Borrow the `SharedState` for harness-side inspection (e.g. GPIO
     /// pin reads, shared-memory peeks).
     pub fn shared(&self) -> &Arc<SharedState> {
         &self.shared
+    }
+
+    /// Connect or disconnect the USB host: VBUS and the host's
+    /// terminations. Takes `&self`, so a harness thread may call it while
+    /// `run_quanta_checked` runs.
+    pub fn usb_plug(&self, present: bool) {
+        let p = &self.shared.peripherals;
+        let mut usb = p.usb.lock().unwrap();
+        usb.set_host_present(present);
+        p.publish_usb_level(&usb);
+    }
+
+    /// Advance a USB host model to `now_us` against the controller and
+    /// raise USBCTRL_IRQ when its line is high afterwards. Does nothing
+    /// while USBCTRL is held in reset. Returns true when the host touched
+    /// the device. Takes `&self`, like [`Self::usb_plug`].
+    pub fn usb_host_poll<H: picoem_common::usb::UsbHost + ?Sized>(&self, host: &mut H, now_us: u64) -> bool {
+        let p = &self.shared.peripherals;
+        let held = p
+            .resets
+            .lock()
+            .unwrap()
+            .is_held_in_reset_base(crate::bus::USBCTRL_REGS_BASE);
+        let (touched, level) = {
+            let mut usb = p.usb.lock().unwrap();
+            usb.set_host_present(true);
+            if held {
+                p.publish_usb_level(&usb);
+                return false;
+            }
+            let touched = host.poll(&mut usb, now_us);
+            p.publish_usb_level(&usb);
+            (touched, usb.irq_level())
+        };
+        if level {
+            self.shared
+                .atomics
+                .assert_irq_shared(crate::irq::IRQ_USBCTRL_IRQ);
+        }
+        touched
     }
 
     /// Test-only: arm a panic injection for the next `run_quanta_checked`
@@ -586,9 +659,11 @@ fn core_worker_body(
             result,
             BarrierResult::Poisoned | BarrierResult::TimedOut { .. }
         ) {
+            bus.park();
             return core;
         }
     }
+    bus.park();
     core
 }
 
@@ -691,10 +766,20 @@ fn coordinator_worker_body(
                     .expect("timer mutex poisoned");
                 timer.regs.poll_alarms(new_master, sys_hz) & 0xF
             };
-            if nvic_bits != 0 {
-                shared.atomics.set_irq_pending(0, nvic_bits);
-                shared.atomics.set_irq_pending(1, nvic_bits);
+            for irq in 0..4u32 {
+                if nvic_bits & (1 << irq) != 0 {
+                    shared.atomics.assert_irq_shared(irq);
+                }
             }
+        }
+
+        // 6. USBCTRL is level sensitive: assert it every quantum its line
+        //    is high. The level is published by every holder of the usb
+        //    lock, so the coordinator never waits on that lock.
+        if shared.peripherals.usb_irq_level() {
+            shared
+                .atomics
+                .assert_irq_shared(crate::irq::IRQ_USBCTRL_IRQ);
         }
 
         let result = barrier.wait();
@@ -1620,6 +1705,72 @@ mod tests {
     /// `step_quantum(0)` clamps to 1 — covers the `n.max(1)` saturating
     /// arm of the public builder validator (the doc-noted footgun guard
     /// at lib.rs:1417). Verifies `build()` succeeds with the clamp.
+    /// Serial firmware state with USBCTRL out of reset and its line forced
+    /// high, both cores halted.
+    fn usb_line_high_emulator() -> Emulator {
+        use picoem_common::usb::{INTE, INTF};
+        let mut emu = Emulator::new(Config::default());
+        emu.bus
+            .write32(0x4000_F000, 1u32 << crate::bus::peripheral_dispatch::RESET_USBCTRL);
+        emu.bus.write32(crate::bus::USBCTRL_REGS_BASE + INTE, 1);
+        emu.bus.write32(crate::bus::USBCTRL_REGS_BASE + INTF, 1);
+        emu
+    }
+
+    /// The coordinator raises USBCTRL_IRQ from the published level while
+    /// another thread holds the usb lock: the quantum must finish, not
+    /// block. Runs on a helper thread with a timeout so a regression
+    /// fails instead of hanging the suite.
+    #[test]
+    fn coordinator_raises_usbctrl_without_taking_usb_lock() {
+        use crate::irq::IRQ_USBCTRL_IRQ;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut threaded = ThreadedEmulator::from_emulator(usb_line_high_emulator());
+        assert!(threaded.shared.peripherals.usb_irq_level(), "seeded from the controller");
+        threaded.shared.atomics.set_halted(0);
+        threaded.shared.atomics.set_halted(1);
+        threaded.shared.atomics.set_irq_pending(0, 0);
+        threaded.shared.atomics.set_irq_pending(1, 0);
+        let shared = threaded.shared.clone();
+        let guard = shared.peripherals.usb.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            threaded.run_quanta_checked(1).expect("one quantum");
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the quantum blocked on the usb lock");
+        drop(guard);
+        for core in 0..2 {
+            assert_ne!(
+                shared.atomics.irq_pending_load(core) & (1 << IRQ_USBCTRL_IRQ),
+                0,
+                "USBCTRL_IRQ pending on core {core}",
+            );
+        }
+    }
+
+    /// `ThreadedEmulator::usb_host_poll` mirrors `Bus::usb_host_poll`: no
+    /// traffic while USBCTRL is held in reset, and the IRQ is asserted when
+    /// the line is high after the poll.
+    #[test]
+    fn usb_host_poll_respects_reset_and_raises_irq() {
+        use crate::irq::IRQ_USBCTRL_IRQ;
+        use picoem_common::usb::cdc_host::CdcHost;
+
+        let threaded = ThreadedEmulator::from_emulator(Emulator::new(Config::default()));
+        let mut host = CdcHost::new();
+        assert!(!threaded.usb_host_poll(&mut host, 1_000), "held in reset");
+        assert_eq!(threaded.shared.atomics.irq_pending_load(0) & (1 << IRQ_USBCTRL_IRQ), 0);
+
+        let threaded = ThreadedEmulator::from_emulator(usb_line_high_emulator());
+        threaded.shared.atomics.set_irq_pending(0, 0);
+        threaded.usb_host_poll(&mut host, 1_000);
+        assert_ne!(threaded.shared.atomics.irq_pending_load(0) & (1 << IRQ_USBCTRL_IRQ), 0);
+    }
+
     #[test]
     fn builder_step_quantum_zero_clamps_then_promotes() {
         let mut emu = EmulatorBuilder::new(Config::default())

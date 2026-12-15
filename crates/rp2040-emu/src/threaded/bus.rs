@@ -70,6 +70,10 @@ const ROSC_BASE: u32 = 0x4006_0000;
 // `SharedState.peripherals.timer`.
 const TIMER_BASE: u32 = 0x4005_4000;
 
+// USB controller: registers take the atomic aliases, DPRAM is plain memory.
+const USBCTRL_DPRAM_BASE: u32 = crate::bus::USBCTRL_DPRAM_BASE;
+const USBCTRL_REGS_BASE: u32 = crate::bus::USBCTRL_REGS_BASE;
+
 // PIO AHB bases (RP2040 has 2 PIO blocks, vs RP2350's 3).
 const PIO0_BASE: u32 = 0x5020_0000;
 const PIO1_BASE: u32 = 0x5030_0000;
@@ -128,12 +132,10 @@ impl WorkerBus {
     /// `Bus`).
     pub fn new(shared: Arc<SharedState>, core_id: usize) -> Self {
         debug_assert!(core_id < 2, "core_id must be 0 or 1");
-        let mut ppb = [Ppb::new(), Ppb::new()];
-        ppb[core_id] = shared.take_initial_ppb(core_id);
-        Self {
+        let parked = shared.parked.lock().expect("parked poisoned")[core_id].take();
+        let mut bus = Self {
             core_id,
-            shared,
-            ppb,
+            ppb: [Ppb::new(), Ppb::new()],
             nvic: [Nvic::new(), Nvic::new()],
             systicks: [SysTick::new(), SysTick::new()],
             bus_fault: false,
@@ -141,7 +143,33 @@ impl WorkerBus {
             active_pc: 0,
             divider: DividerLocal::default(),
             interp: [0u32; 32],
+            shared,
+        };
+        match parked {
+            Some(p) => {
+                bus.ppb[core_id] = p.ppb;
+                bus.nvic[core_id] = p.nvic;
+                bus.systicks[core_id] = p.systick;
+                bus.divider = p.divider;
+                bus.interp = p.interp;
+            }
+            None => bus.ppb[core_id] = bus.shared.take_initial_ppb(core_id),
         }
+        bus
+    }
+
+    /// Park this core's local state in `SharedState::parked` for the
+    /// `WorkerBus` of the next `run_quanta_checked` call.
+    pub fn park(mut self) {
+        let c = self.core_id;
+        let local = CoreLocal {
+            ppb: self.ppb[c].clone(),
+            nvic: self.nvic[c],
+            systick: std::mem::take(&mut self.systicks[c]),
+            divider: self.divider,
+            interp: self.interp,
+        };
+        self.shared.parked.lock().expect("parked poisoned")[c] = Some(local);
     }
 
     /// Drain the cross-core IRQ pending mask published by the
@@ -617,13 +645,16 @@ impl WorkerBus {
                 .lock()
                 .unwrap()
                 .pll_usb_write_at(offset, val, alias, mc),
-            RESETS_BASE => self
-                .shared
-                .peripherals
-                .resets
-                .lock()
-                .unwrap()
-                .write(offset, val, alias),
+            RESETS_BASE => {
+                let p = &self.shared.peripherals;
+                let entered = p.resets.lock().unwrap().write(offset, val, alias);
+                // Asserting USBCTRL's reset clears the controller.
+                if entered & (1u32 << crate::bus::peripheral_dispatch::RESET_USBCTRL) != 0 {
+                    let mut usb = p.usb.lock().unwrap();
+                    usb.reset();
+                    p.publish_usb_level(&usb);
+                }
+            }
             IO_BANK0_BASE => self
                 .shared
                 .peripherals
@@ -666,8 +697,11 @@ impl WorkerBus {
 
     fn ahb_read32(&mut self, addr: u32) -> u32 {
         let canonical = addr & !0x3000;
-        let _base = canonical & 0xFFFF_F000;
+        let base = canonical & 0xFFFF_F000;
         let offset = canonical & 0x0000_0FFF;
+        if base == USBCTRL_REGS_BASE || base == USBCTRL_DPRAM_BASE {
+            return self.usb_read32(base, offset);
+        }
         // PIO blocks are 0x10_0000 bytes apart; mask the block bit out
         // to get the per-block base.
         let block = match addr & 0xFFF0_0000 {
@@ -691,6 +725,11 @@ impl WorkerBus {
         let canonical = addr & !0x3000;
         let offset = canonical & 0x0000_0FFF;
         let alias = (addr >> 12) & 3;
+        let base = canonical & 0xFFFF_F000;
+        if base == USBCTRL_REGS_BASE || base == USBCTRL_DPRAM_BASE {
+            self.usb_write(base, offset, val, alias, 4);
+            return;
+        }
         let block = match addr & 0xFFF0_0000 {
             x if x == PIO0_BASE => Some(0u8),
             x if x == PIO1_BASE => Some(1u8),
@@ -741,6 +780,54 @@ impl WorkerBus {
         }
         // DMA / others → legacy HashMap.
         self.legacy_write(canonical, val, alias);
+    }
+
+    // ----------------------------------------------------------------
+    // USB controller — registers are reset-gated like the serial Bus,
+    // DPRAM is not. Each access publishes the line level under the lock.
+    // ----------------------------------------------------------------
+
+    fn usb_held(&self) -> bool {
+        self.shared
+            .peripherals
+            .resets
+            .lock()
+            .unwrap()
+            .is_held_in_reset_base(USBCTRL_REGS_BASE)
+    }
+
+    fn usb_read32(&mut self, base: u32, offset: u32) -> u32 {
+        if base == USBCTRL_REGS_BASE && self.usb_held() {
+            return 0;
+        }
+        let p = &self.shared.peripherals;
+        let mut usb = p.usb.lock().unwrap();
+        let v = if base == USBCTRL_REGS_BASE {
+            usb.read32(offset)
+        } else {
+            usb.read_dpram(offset, 4)
+        };
+        p.publish_usb_level(&usb);
+        v
+    }
+
+    fn usb_write(&mut self, base: u32, offset: u32, val: u32, alias: u32, size: u8) {
+        if base == USBCTRL_REGS_BASE && self.usb_held() {
+            return;
+        }
+        let p = &self.shared.peripherals;
+        let mut usb = p.usb.lock().unwrap();
+        if base == USBCTRL_REGS_BASE {
+            usb.write32(offset, val, alias);
+        } else {
+            usb.write_dpram(offset, val, size);
+        }
+        p.publish_usb_level(&usb);
+    }
+
+    /// True for an address in the USB DPRAM, which takes every access width.
+    fn is_usb_dpram(addr: u32) -> bool {
+        (addr & !0x3000) & 0xFFFF_F000 == USBCTRL_DPRAM_BASE
     }
 
     // ----------------------------------------------------------------
@@ -993,6 +1080,22 @@ impl WorkerBus {
 // is carried on the serial `Sio` type along with its own accounting
 // that only the serial path needs.
 
+/// One core's `WorkerBus`-local state between `run_quanta_checked` calls.
+pub struct CoreLocal {
+    pub ppb: Ppb,
+    pub nvic: Nvic,
+    pub systick: SysTick,
+    divider: DividerLocal,
+    interp: [u32; 32],
+}
+
+impl CoreLocal {
+    /// State seeded from the serial `Bus` at promotion.
+    pub fn seed(ppb: Ppb, nvic: Nvic) -> Self {
+        Self { ppb, nvic, systick: SysTick::new(), divider: DividerLocal::default(), interp: [0; 32] }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct DividerLocal {
     dividend: u32,
@@ -1082,6 +1185,10 @@ impl CoreBus for WorkerBus {
             self.shared.memory.write8(addr, val);
             return;
         }
+        if Self::is_usb_dpram(addr) {
+            self.usb_write(USBCTRL_DPRAM_BASE, addr & 0xFFF, val as u32, 0, 1);
+            return;
+        }
         // Sub-word MMIO write: serial `Bus` ignores narrow writes to
         // most peripherals (PIO / SIO GPIO) because RMW would trigger
         // side-effects on read-with-side-effects registers. Stage 3b.3
@@ -1098,6 +1205,10 @@ impl CoreBus for WorkerBus {
     fn write16(&mut self, addr: u32, val: u16) {
         if Self::is_ram_or_rom_addr(addr) {
             self.shared.memory.write16(addr, val);
+            return;
+        }
+        if Self::is_usb_dpram(addr) {
+            self.usb_write(USBCTRL_DPRAM_BASE, addr & 0xFFF, val as u32, 0, 2);
             return;
         }
         let word_addr = addr & !3;
@@ -1446,6 +1557,55 @@ mod tests {
         assert_eq!(b0.read32(0x4000_803C), 0x1);
         // CLK_SYS_SELECTED at 0x44 mirrors 1<<SRC (here SRC=1 → 2).
         assert_eq!(b0.read32(0x4000_8044), 0x2);
+    }
+
+    /// A core's NVIC enables, VTOR and SysTick survive from one
+    /// `WorkerBus` to the next through `park`, as from one
+    /// `run_quanta_checked` call to the next.
+    #[test]
+    fn park_carries_nvic_vtor_and_systick_to_the_next_worker_bus() {
+        let (shared, mut b0) = fresh_worker(0);
+        b0.write32(0xE000_E100, (1 << 5) | (1 << 31)); // ISER0
+        b0.write32(0xE000_ED08, 0x2000_0100); // VTOR
+        b0.write32(0xE000_E014, 1234); // SYST_RVR
+        b0.park();
+        let mut b1 = WorkerBus::new(shared.clone(), 0);
+        assert_eq!(b1.read32(0xE000_E100), (1 << 5) | (1 << 31));
+        assert_eq!(b1.read32(0xE000_ED08), 0x2000_0100);
+        assert_eq!(b1.read32(0xE000_E014), 1234);
+        // The other core's slot was not touched.
+        assert_eq!(WorkerBus::new(shared, 1).read32(0xE000_E100), 0);
+    }
+
+    /// USBCTRL registers are reset-gated, DPRAM takes narrow writes in one
+    /// access, each access publishes the line level, and entering reset
+    /// clears the controller as the serial Bus does.
+    #[test]
+    fn usbctrl_publishes_irq_level_and_resets_on_reset_entry() {
+        use crate::bus::peripheral_dispatch::RESET_USBCTRL;
+        use picoem_common::usb::{INTE, INTF};
+        let (shared, mut b0) = fresh_worker(0);
+        let regs = crate::bus::USBCTRL_REGS_BASE;
+        let dpram = crate::bus::USBCTRL_DPRAM_BASE;
+        b0.write32(regs + INTE, 1);
+        assert_eq!(b0.read32(regs + INTE), 0, "held in reset");
+
+        b0.write32(0x4000_C000 + 0x3000, 1u32 << RESET_USBCTRL);
+        b0.write32(regs + INTE, 1);
+        assert!(!shared.peripherals.usb_irq_level(), "enabled but nothing pending");
+        b0.write32(regs + INTF, 1);
+        assert!(shared.peripherals.usb_irq_level(), "forced and enabled: line high");
+
+        b0.write8(dpram + 0x181, 0x22);
+        b0.write16(dpram + 0x182, 0x4433);
+        b0.write8(dpram + 0x180, 0x11);
+        assert_eq!(b0.read32(dpram + 0x180), 0x4433_2211);
+        assert_eq!(b0.read8(dpram + 0x182), 0x33);
+
+        b0.write32(0x4000_C000 + 0x2000, 1u32 << RESET_USBCTRL);
+        assert!(!shared.peripherals.usb_irq_level(), "reset entry drops the line");
+        b0.write32(0x4000_C000 + 0x3000, 1u32 << RESET_USBCTRL);
+        assert_eq!(b0.read32(regs + INTE), 0, "reset entry cleared INTE");
     }
 
     #[test]

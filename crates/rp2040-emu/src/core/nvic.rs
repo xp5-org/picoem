@@ -92,25 +92,22 @@ impl Nvic {
 
     // --- Pending ----------------------------------------------------------
 
-    /// Mark IRQ line `irq` as pending. No-op if
-    /// `irq >= crate::irq::IRQ_COUNT` — RP2040 routes only lines 0..=25
-    /// to the NVIC; bits 26..=31 are RAZ/WI on real silicon.
+    /// Mark IRQ line `irq` as pending. No-op if `irq >= 32`.
     ///
     /// This is a set operation, not a toggle — level peripherals
     /// re-assert every cycle the condition holds, so repeated calls
     /// with the same line are idempotent.
     #[inline]
     pub fn set_pending(&mut self, irq: u8) {
-        if (irq as u32) < crate::irq::IRQ_COUNT {
+        if (irq as u32) < crate::irq::NVIC_LINES {
             self.pending |= 1u32 << irq;
         }
     }
 
-    /// Clear the pending bit for IRQ line `irq`. No-op if
-    /// `irq >= crate::irq::IRQ_COUNT`.
+    /// Clear the pending bit for IRQ line `irq`. No-op if `irq >= 32`.
     #[inline]
     pub fn clear_pending(&mut self, irq: u8) {
-        if (irq as u32) < crate::irq::IRQ_COUNT {
+        if (irq as u32) < crate::irq::NVIC_LINES {
             self.pending &= !(1u32 << irq);
         }
     }
@@ -124,21 +121,18 @@ impl Nvic {
 
     // --- Enable mask ------------------------------------------------------
 
-    /// Unmask IRQ line `irq`. No-op if `irq >= crate::irq::IRQ_COUNT`
-    /// — RP2040 routes only lines 0..=25 to the NVIC; bits 26..=31 are
-    /// RAZ/WI on real silicon.
+    /// Unmask IRQ line `irq`. No-op if `irq >= 32`.
     #[inline]
     pub fn set_enabled(&mut self, irq: u8) {
-        if (irq as u32) < crate::irq::IRQ_COUNT {
+        if (irq as u32) < crate::irq::NVIC_LINES {
             self.enabled |= 1u32 << irq;
         }
     }
 
-    /// Mask IRQ line `irq` (clear the enable bit). No-op if
-    /// `irq >= crate::irq::IRQ_COUNT`.
+    /// Mask IRQ line `irq` by clearing its enable bit. No-op if `irq >= 32`.
     #[inline]
     pub fn clear_enabled(&mut self, irq: u8) {
-        if (irq as u32) < crate::irq::IRQ_COUNT {
+        if (irq as u32) < crate::irq::NVIC_LINES {
             self.enabled &= !(1u32 << irq);
         }
     }
@@ -271,12 +265,11 @@ mod tests {
         let mut n = Nvic::new();
         n.set_pending(32);
         n.set_pending(255);
-        // RP2040 routes only lines 0..=25 — bits 26..=31 are RAZ/WI on
-        // real silicon, so the API must reject them too (not just the
-        // 32-line architectural ceiling).
+        assert_eq!(n.pending, 0);
+        // Lines 26..=31 have no peripheral but software pends them.
         n.set_pending(26);
         n.set_pending(31);
-        assert_eq!(n.pending, 0);
+        assert_eq!(n.pending, (1 << 26) | (1 << 31));
     }
 
     #[test]
@@ -314,11 +307,10 @@ mod tests {
         let mut n = Nvic::new();
         n.set_enabled(32);
         n.set_enabled(200);
-        // Same RAZ/WI structural reason as set_pending — bits 26..=31
-        // must not latch even though they fit in the 32-bit register.
+        assert_eq!(n.enabled, 0);
         n.set_enabled(26);
         n.set_enabled(31);
-        assert_eq!(n.enabled, 0);
+        assert_eq!(n.enabled, (1 << 26) | (1 << 31));
     }
 
     // --- Priority --------------------------------------------------------

@@ -21,7 +21,7 @@
 //! destination peripheral — which is why the documented lock order for
 //! a single MMIO dispatch is:
 //!
-//! `resets < clocks < io < timer < legacy`
+//! `resets < clocks < io < timer < usb < legacy`
 //!
 //! Stage 3b.3 has zero nested lock sites per dispatch (each branch
 //! acquires and releases one lock), so this is a forward-looking
@@ -48,6 +48,9 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use picoem_common::usb::UsbCtrl;
 
 use picoem_common::clocks::{pll_cs_read_with_lock, pll_should_arm_lock};
 
@@ -202,8 +205,11 @@ impl ResetsState {
         self.resets.read32(offset)
     }
 
-    pub fn write(&mut self, offset: u32, val: u32, alias: u32) {
+    /// Apply a RESETS write and return the bits that entered reset.
+    pub fn write(&mut self, offset: u32, val: u32, alias: u32) -> u32 {
+        let before = self.resets.state;
         self.resets.write32(offset, val, alias);
+        self.resets.state & !before
     }
 
     /// True iff the peripheral whose bus base is `base` is currently held
@@ -302,7 +308,7 @@ impl Default for TimerState {
 /// threads. Lives behind an `Arc` on `SharedState`.
 ///
 /// Lock order (matches the dispatch order in `WorkerBus::apb_{read,write}32`):
-/// `resets < clocks < io < timer < legacy`.
+/// `resets < clocks < io < timer < usb < legacy`.
 pub struct Peripherals {
     pub clocks: Mutex<ClocksState>,
     pub resets: Mutex<ResetsState>,
@@ -310,6 +316,12 @@ pub struct Peripherals {
     /// TIMER peripheral. Typed state because TIMELR read latches TIMEHR —
     /// a HashMap cannot replicate that side effect.
     pub timer: Mutex<TimerState>,
+    /// USB controller, registers and DPRAM.
+    pub usb: Mutex<UsbCtrl>,
+    /// Level of the USBCTRL interrupt line. Every holder of the usb lock
+    /// publishes it after touching the controller; the coordinator reads it
+    /// without the lock.
+    pub usb_irq_level: AtomicBool,
     /// Untyped fallback HashMap for peripheral regions we have not
     /// migrated to typed storage on the threaded path yet: UART / SPI /
     /// I2C / ADC / PWM / DMA / WATCHDOG / XIP_CTRL / SSI / SYSINFO /
@@ -331,8 +343,22 @@ impl Peripherals {
             resets: Mutex::new(ResetsState::new_default()),
             io: Mutex::new(IoState::new_default()),
             timer: Mutex::new(TimerState::new_default()),
+            usb: Mutex::new(UsbCtrl::new_rp2040()),
+            usb_irq_level: AtomicBool::new(false),
             legacy: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+impl Peripherals {
+    /// Publish the USBCTRL line level; `usb` is the locked controller.
+    pub fn publish_usb_level(&self, usb: &UsbCtrl) {
+        self.usb_irq_level.store(usb.irq_level(), Ordering::Release);
+    }
+
+    /// The USBCTRL line level last published.
+    pub fn usb_irq_level(&self) -> bool {
+        self.usb_irq_level.load(Ordering::Acquire)
     }
 }
 

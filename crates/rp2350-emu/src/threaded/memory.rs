@@ -202,7 +202,12 @@ impl SharedMemory {
     // Read methods
     // ---------------------------------------------------------------
 
+    /// An unaligned word is read a byte at a time, as the M33 does for
+    /// normal memory; newlib's memcpy relies on it.
     pub fn read32(&self, addr: u32) -> u32 {
+        if addr & 3 != 0 {
+            return (0..4).fold(0u32, |v, i| v | (self.read8(addr.wrapping_add(i)) as u32) << (8 * i));
+        }
         if let Some(idx) = Self::sram_idx(addr) {
             self.sram[idx].load(Relaxed)
         } else if addr < ROM_BASE + ROM_SIZE {
@@ -216,8 +221,11 @@ impl SharedMemory {
         }
     }
 
-    /// Assumes halfword-aligned address (bit 0 = 0).
+    /// An odd address is read a byte at a time.
     pub fn read16(&self, addr: u32) -> u16 {
+        if addr & 1 != 0 {
+            return self.read8(addr) as u16 | (self.read8(addr.wrapping_add(1)) as u16) << 8;
+        }
         let word = self.read32(addr & !3);
         if addr & 2 != 0 {
             (word >> 16) as u16
@@ -250,7 +258,14 @@ impl SharedMemory {
     // Write methods
     // ---------------------------------------------------------------
 
+    /// An unaligned word is written a byte at a time.
     pub fn write32(&self, addr: u32, val: u32) {
+        if addr & 3 != 0 {
+            for i in 0..4 {
+                self.write8(addr.wrapping_add(i), (val >> (8 * i)) as u8);
+            }
+            return;
+        }
         if let Some(idx) = Self::sram_idx(addr) {
             match Self::sram_alias(addr) {
                 0 => self.sram[idx].store(val, Relaxed),
@@ -270,7 +285,13 @@ impl SharedMemory {
     }
 
     /// Assumes halfword-aligned address (bit 0 = 0).
+    /// An odd address is written a byte at a time.
     pub fn write16(&self, addr: u32, val: u16) {
+        if addr & 1 != 0 {
+            self.write8(addr, val as u8);
+            self.write8(addr.wrapping_add(1), (val >> 8) as u8);
+            return;
+        }
         if let Some(idx) = Self::sram_idx(addr) {
             let shift = (addr & 2) * 8;
             let mask = 0xFFFFu32 << shift;
@@ -555,6 +576,24 @@ mod tests {
 
     /// SRAM base address (plain alias).
     const BASE: u32 = 0x2000_0000;
+
+    /// Unaligned word and halfword accesses reach the bytes at their own
+    /// address, as on the M33 and in the Serial memory.
+    #[test]
+    fn unaligned_word_and_halfword_access_use_their_own_bytes() {
+        let mem = SharedMemory::new();
+        for i in 0..8u32 {
+            mem.write8(BASE + i, i as u8 + 1);
+        }
+        assert_eq!(mem.read32(BASE + 1), 0x0504_0302);
+        assert_eq!(mem.read32(BASE + 3), 0x0706_0504);
+        assert_eq!(mem.read16(BASE + 3), 0x0504);
+        mem.write32(BASE + 2, 0xAABB_CCDD);
+        assert_eq!(mem.read32(BASE), 0xCCDD_0201);
+        assert_eq!(mem.read32(BASE + 4), 0x0807_AABB);
+        mem.write16(BASE + 5, 0x1122);
+        assert_eq!(mem.read32(BASE + 4), 0x0811_22BB);
+    }
 
     #[test]
     fn read32_write32_roundtrip() {

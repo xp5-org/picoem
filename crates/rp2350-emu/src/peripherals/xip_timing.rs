@@ -130,6 +130,7 @@ struct Burst {
     select: u64,
 }
 
+#[derive(Clone)]
 pub struct XipTiming {
     /// Off charges every XIP access one cycle, as before the model existed.
     pub enabled: bool,
@@ -142,6 +143,15 @@ pub struct XipTiming {
     burst: Option<Burst>,
     qmi_free: u64,
     pub stats: XipStats,
+    /// The line, `addr >> 3`, of the last cached access, which is resident
+    /// and most recently used in its set while `ctrl` equals `hit_ctrl`
+    /// and no maintenance has run: a read of it again is a plain hit.
+    hit_line: u32,
+    hit_ctrl: u32,
+    /// Moves on every change of the tags, the MRU bits or CTRL. While it stands still, an
+    /// access that hit before hits again and changes nothing but the counters, which is what
+    /// lets the block engine replay a run of fetch hits; see [`Self::replay_hits`].
+    pub generation: u64,
 }
 
 impl Default for XipTiming {
@@ -187,6 +197,14 @@ fn tail(timing: u32, write: bool) -> u64 {
     if write || rxdelay < 3 { 2 } else { 2 + (rxdelay - 1) / 2 }
 }
 
+/// A starting generation no other `XipTiming` has used, so a block recorded against one
+/// instance never replays against another.
+fn fresh_gen() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) << 32
+}
+
 impl XipTiming {
     pub fn new() -> Self {
         Self {
@@ -199,6 +217,9 @@ impl XipTiming {
             burst: None,
             qmi_free: 0,
             stats: XipStats::default(),
+            hit_line: u32::MAX,
+            hit_ctrl: 0,
+            generation: fresh_gen(),
         }
     }
 
@@ -258,10 +279,22 @@ impl XipTiming {
 
     /// Wait states beyond one cycle for an access of `size` bytes to `addr` in region 0x1 at
     /// core cycle `now`. `qmi` is the QMI register file.
+    #[inline]
     pub fn access(&mut self, qmi: &[u32; 28], addr: u32, size: u32, write: bool, now: u64) -> u32 {
         if !self.enabled || addr >> 28 != 0x1 {
             return 0;
         }
+        if !write && addr >> 3 == self.hit_line && self.ctrl == self.hit_ctrl {
+            self.ctr_acc = self.ctr_acc.wrapping_add(1);
+            self.ctr_hit = self.ctr_hit.wrapping_add(1);
+            self.stats.hits += 1;
+            return 0;
+        }
+        self.access_slow(qmi, addr, size, write, now)
+    }
+
+    #[inline(never)]
+    fn access_slow(&mut self, qmi: &[u32; 28], addr: u32, size: u32, write: bool, now: u64) -> u32 {
         let mode = (addr >> 26) & 3;
         if mode == 2 {
             if write {
@@ -289,13 +322,19 @@ impl XipTiming {
             }) {
                 self.ctr_hit = self.ctr_hit.wrapping_add(1);
                 self.stats.hits += 1;
-                self.mru[set] = w as u8;
+                if self.mru[set] != w as u8 {
+                    self.mru[set] = w as u8;
+                    self.generation += 1;
+                }
                 if write && writable {
                     self.tags[w][set] |= DIRTY;
                 }
+                self.hit_line = addr >> 3;
+                self.hit_ctrl = self.ctrl;
                 return 0;
             }
             self.stats.misses += 1;
+            self.generation += 1;
             let victim = if ways.len() == 1 {
                 0
             } else if self.tags[0][set] & PINNED != 0 {
@@ -317,6 +356,8 @@ impl XipTiming {
                 }
                 self.tags[victim][set] = VALID | tag | if write && writable { DIRTY } else { 0 };
                 self.mru[set] = victim as u8;
+                self.hit_line = addr >> 3;
+                self.hit_ctrl = self.ctrl;
                 self.transfer(qmi, window, false, addr & !(LINE - 1), LINE, t)
             }
         } else {
@@ -327,7 +368,37 @@ impl XipTiming {
         extra.min(u32::MAX as u64) as u32
     }
 
+    /// Counts `n` cached accesses that hit, the last of them in line `line`, `addr >> 3`,
+    /// without looking them up. Exact when each one hit with `generation` as it is now and none moved
+    /// it: such hits leave the tags and MRU bits as they found them.
+    #[inline]
+    pub fn replay_hits(&mut self, n: u32, line: u32) {
+        self.ctr_acc = self.ctr_acc.wrapping_add(n);
+        self.ctr_hit = self.ctr_hit.wrapping_add(n);
+        self.stats.hits += n as u64;
+        self.hit_line = line;
+        self.hit_ctrl = self.ctrl;
+    }
+
+    /// A cached read of `addr` would hit in the way its set used last, so it
+    /// would change nothing but the counters. No side effect.
+    pub fn would_hit_mru(&self, addr: u32) -> bool {
+        if !self.enabled || addr >> 28 != 0x1 || (addr >> 26) & 3 != 0 || addr & (1 << 25) != 0 || !self.cache_on() {
+            return false;
+        }
+        let set = ((addr >> 3) as usize) & (SETS - 1);
+        let tag = (addr >> 13) & TAG_MASK;
+        let w = self.mru[set] as usize;
+        if self.ctrl & CTRL_SPLIT_WAYS != 0 && w != 0 {
+            return false;
+        }
+        let t = self.tags[w][set];
+        t & VALID != 0 && t & TAG_MASK == tag
+    }
+
     fn maintain(&mut self, addr: u32) {
+        self.hit_line = u32::MAX;
+        self.generation += 1;
         let set = ((addr >> 3) as usize) & (SETS - 1);
         let tag = (addr >> 13) & TAG_MASK;
         match addr & 7 {
@@ -363,7 +434,10 @@ impl XipTiming {
 
     pub fn write_reg(&mut self, offset: u32, val: u32) {
         match offset & 0xFFF {
-            0x00 => self.ctrl = val & 0xFFB,
+            0x00 => {
+                self.ctrl = val & 0xFFB;
+                self.generation += 1;
+            }
             // The counters clear on any write.
             0x0C => self.ctr_hit = 0,
             0x10 => self.ctr_acc = 0,

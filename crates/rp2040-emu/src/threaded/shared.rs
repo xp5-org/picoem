@@ -91,6 +91,11 @@ pub struct SharedState {
     /// `spawn_worker` signature while still preserving pre-run pokes
     /// (VTOR, NVIC pending/enable via ICSR, SHPR priorities).
     pub initial_ppb: Arc<Mutex<Option<[Ppb; 2]>>>,
+    /// Each core's `WorkerBus`-local state, parked when a
+    /// `run_quanta_checked` call ends so the next call resumes with it:
+    /// NVIC enables and priorities, VTOR and the rest of the PPB, SysTick.
+    /// `from_emulator` seeds it from the serial `Bus`.
+    pub parked: Arc<Mutex<[Option<crate::threaded::bus::CoreLocal>; 2]>>,
 }
 
 impl SharedState {
@@ -120,6 +125,7 @@ impl SharedState {
             poisoned: Arc::new(AtomicBool::new(false)),
             panic_info: Arc::new(Mutex::new(None)),
             initial_ppb: Arc::new(Mutex::new(None)),
+            parked: Arc::new(Mutex::new([None, None])),
         }
     }
 
